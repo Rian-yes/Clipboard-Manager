@@ -4,7 +4,7 @@ A modern, context-aware clipboard manager for Android 10 and above. By leveragin
 
 ---
 
-## 🚀 Key Features
+## Key Features
 
 * **Background Monitoring via Shizuku or LSPosed Hook:** Seamlessly monitors clipboard changes in the background either by communicating with Android system services via Shizuku shell-level IPC (no root required) or by hooking directly into `system_server` via an **LSPosed** (`libxposed`) module.
 * **Context-Aware Metadata Harvesting:** Records rich origin telemetry for every clip—including source app identity, window labels, activity names, user profiles, and previous foreground app context to trace copy-paste workflows.
@@ -22,7 +22,7 @@ A modern, context-aware clipboard manager for Android 10 and above. By leveragin
 
 ---
 
-## 📋 Clipboard Capture & Metadata Engine
+## Clipboard Capture & Metadata Engine
 
 The core capture mechanism runs continuously inside a background foreground service. Below is a detailed breakdown of how clips and their associated context are processed:
 
@@ -52,7 +52,7 @@ To prevent clutter from rapid double-copies or repeated system broadcasts, the s
 
 ---
 
-## 🛠️ Architecture & Component Breakdown
+## Architecture & Component Breakdown
 
 ### 1. Application Core & Lifecycle
 * **`MainApplication.kt`**: Handles top-level application initialization, initializes Shizuku multi-process support, and configures runtime environments.
@@ -60,7 +60,7 @@ To prevent clutter from rapid double-copies or repeated system broadcasts, the s
 * **`PermissionActivity.kt`**: Centralized onboarding screen to check and request Shizuku binder authorization, notification permissions, overlay draw permissions, and battery optimization exclusions.
 
 ### 2. Background Services, Overlay & LSPosed Hook
-* **`hook/` (`Entry.kt`, `LsposedBridge.kt`, `Common.kt`)**: Integrated LSPosed (`libxposed`) module that hooks `system_server` to capture clipboard events. All LSPosed UI remains hidden when the hook is inactive, and Shizuku becomes an optional fallback when the hook is active.
+* **`hook/` (`Entry.kt`, `LsposedBridge.kt`, `Common.kt`)**: Integrated LSPosed (`libxposed`) module that hooks `system_server` to capture clipboard events. LSPosed settings and status UI remain hidden unless the app is enabled through an LSPosed Manager app, and Shizuku becomes an optional fallback when the hook is active.
 * **`ClipboardService.kt`**: The primary foreground service that listens for system clipboard change events, extracts clip contents and context metadata, enforces deduplication and retention rules, evaluates automation triggers, and optionally broadcasts outbound intents.
 * **`OverlayWindowManager.kt`**: Manages the floating quick-access trigger button on top of other apps, handling touch interactions, drag-and-snap animations, and dismiss drop zones.
 * **`ClipboardTileService.kt`**: Quick Settings tile implementation allowing users to toggle clipboard monitoring directly from the system shade with real-time state synchronization.
@@ -84,7 +84,7 @@ To prevent clutter from rapid double-copies or repeated system broadcasts, the s
 
 ---
 
-## 📋 Setup & Requirements
+## Setup & Requirements
 
 1. **Android Version:** Android 10.0 (API 29) or higher.
 2. **Capture Backend (choose one):**
