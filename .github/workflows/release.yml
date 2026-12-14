@@ -69,18 +69,7 @@ jobs:
           if [ -n "${{ inputs.release_notes }}" ]; then
             printf '%s\n' "${{ inputs.release_notes }}" > release_notes.md
           else
-            cat <<'EOF' > release_notes.md
-          ## Clipboard Manager ${{ steps.version.outputs.tag }}
-
-          Initial release of Clipboard Manager APK.
-
-          ### Requirements
-          - Android 10.0 (API 29) or higher
-          - **Shizuku** (Wireless Debugging / ADB / Root) **or** **LSPosed** (enable module with `system` and `nocom.rian.clipboardmanager` scopes)
-
-          ### Feedback
-          Any feedback is welcome! If you find any issues, please report them in the **Issues** section.
-          EOF
+            cp RELEASE_NOTES.md release_notes.md
           fi
 
       - name: Publish GitHub Release
