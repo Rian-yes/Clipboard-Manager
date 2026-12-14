@@ -525,10 +525,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun startClipboardServiceIfShizukuReady() {
         try {
-            if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+            val isShizukuReady = try {
+                Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            } catch (e: Exception) { false }
+
+            val isHookActive = nocom.rian.clipboardmanager.hook.LsposedBridge.isHookCurrentlyActive(this)
+            // If LSPosed hook is installed, Shizuku is optional (used as fallback only)
+            if (isShizukuReady || isHookActive) {
                 val monitoringEnabled = getSharedPreferences("clipboard_settings", MODE_PRIVATE)
                     .getBoolean("monitoring_enabled", true)
-    
+
                 if (monitoringEnabled) {
                     startClipboardService()
                 }
@@ -537,12 +543,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startClipboardService() {
-        val intent = Intent(this, ClipboardService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
+        nocom.rian.clipboardmanager.service.ServiceStarter.start(this)
     }
 
     private fun checkOverlayPermissionGuard() {
@@ -744,6 +745,15 @@ class MainActivity : AppCompatActivity() {
         val monitoringEnabled = prefs.getBoolean("monitoring_enabled", true)
         
         if (!monitoringEnabled) {
+            shizukuSnackbar?.dismiss()
+            shizukuSnackbar = null
+            return
+        }
+
+        // If LSPosed hook is installed, Shizuku is optional (fallback only) — suppress snackbar!
+        val preferHook = prefs.getBoolean(SettingsActivity.KEY_USE_LSPOSED_HOOK, true)
+        val isHookActive = preferHook && nocom.rian.clipboardmanager.hook.LsposedBridge.isHookCurrentlyActive(this)
+        if (isHookActive) {
             shizukuSnackbar?.dismiss()
             shizukuSnackbar = null
             return

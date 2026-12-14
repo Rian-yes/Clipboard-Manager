@@ -47,29 +47,28 @@ class SettingsActivity : AppCompatActivity() {
     private var prefetchedApps: List<AppEntry>? = null
  
     private val prefChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { sharedPreferences, key ->
-        if (key == KEY_MONITORING_ENABLED) {
-            val newValue = sharedPreferences.getBoolean(KEY_MONITORING_ENABLED, true)
-            
-            // 1. Update the activity UI on the main thread if it changed from the tile
-            runOnUiThread {
-                // Replace 'switchMonitoring' with the actual ID of your toggle switch in activity_settings.xml
-                if (binding.switchMonitoring.isChecked != newValue) {
-                    binding.switchMonitoring.isChecked = newValue
+        when (key) {
+            KEY_MONITORING_ENABLED -> {
+                val newValue = sharedPreferences.getBoolean(KEY_MONITORING_ENABLED, true)
+                runOnUiThread {
+                    if (binding.switchMonitoring.isChecked != newValue) {
+                        binding.switchMonitoring.isChecked = newValue
+                    }
+                }
+                try {
+                    TileService.requestListeningState(
+                        this,
+                        ComponentName(this, ClipboardTileService::class.java)
+                    )
+                } catch (e: Exception) {
+                    android.util.Log.e("SettingsActivity", "Failed to request tile update", e)
                 }
             }
- 
-            // 2. Request tile update (keeps things synced if triggered from activity)
-            try {
-                TileService.requestListeningState(
-                    this,
-                    ComponentName(this, ClipboardTileService::class.java)
-                )
-            } catch (e: Exception) {
-                android.util.Log.e("SettingsActivity", "Failed to request tile update", e)
+            KEY_USE_LSPOSED_HOOK -> {
+                runOnUiThread { checkAndApplyMonitoringStatus() }
             }
         }
     }
-    
     // ── SAF launchers ─────────────────────────────────────────────────────────
  
     private val exportLauncher = registerForActivityResult(
@@ -125,6 +124,7 @@ class SettingsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         prefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
+        nocom.rian.clipboardmanager.hook.LsposedBridge.pingHook(this)
         
         // Refresh UI state dynamically in case Shizuku status changed
         checkAndApplyMonitoringStatus()
@@ -182,31 +182,47 @@ class SettingsActivity : AppCompatActivity() {
         } catch (e: Exception) { false }
 
         val prefEnabled = prefs.getBoolean(KEY_MONITORING_ENABLED, true)
-        
-        // 1. Always set the visual switch to the user's actual saved preference.
-        // (Because we use '!buttonView.isPressed' in the listener, this programmatic 
-        // change won't accidentally trigger a service restart).
+        val hookInstalled = nocom.rian.clipboardmanager.hook.LsposedBridge.isHookCurrentlyActive(this)
+
+        val useHook = prefs.getBoolean(KEY_USE_LSPOSED_HOOK, true)
+        val isHookActive = hookInstalled && useHook
+
+        // If both engines are available and authorized, show the switcher row
+        if (isShizukuAlive && hookInstalled) {
+            binding.dividerEngineSwitch.visibility = View.VISIBLE
+            binding.engineSwitchContainer.visibility = View.VISIBLE
+            binding.switchEngineLsposed.isChecked = useHook
+            if (useHook) {
+                binding.tvEngineSwitchSubtitle.text = "LSPosed Hook active (Tap to switch to Shizuku)"
+            } else {
+                binding.tvEngineSwitchSubtitle.text = "Shizuku active (Tap to switch to LSPosed Hook)"
+            }
+        } else {
+            binding.dividerEngineSwitch.visibility = View.GONE
+            binding.engineSwitchContainer.visibility = View.GONE
+        }
+
         binding.switchMonitoring.isChecked = prefEnabled
 
-        if (!isShizukuAlive) {
-            // 2. Lock the switch so it can't be interacted with directly
+        if (!isShizukuAlive && !hookInstalled) {
             binding.switchMonitoring.isEnabled = false
-            
             binding.iconMonitoringWarning.visibility = View.VISIBLE
             binding.tvMonitoringStatus.text = "⚠ Shizuku disconnected or permission denied. Tap to fix."
             binding.tvMonitoringStatus.setTextColor(getColor(R.color.md_theme_error))
         } else {
-            // 3. Restore full functionality once Shizuku is back
             binding.switchMonitoring.isEnabled = true
             binding.iconMonitoringWarning.visibility = View.GONE
             
-            // Restore normal text color
             val typedValue = android.util.TypedValue()
             theme.resolveAttribute(com.google.android.material.R.attr.colorOnSurfaceVariant, typedValue, true)
             binding.tvMonitoringStatus.setTextColor(typedValue.data)
             
             if (prefEnabled && nocom.rian.clipboardmanager.service.ClipboardService.isRunning) {
-                binding.tvMonitoringStatus.text = "Active — capturing clipboard changes"
+                if (isHookActive) {
+                    binding.tvMonitoringStatus.text = "Active — capturing clipboard via LSPosed hook"
+                } else {
+                    binding.tvMonitoringStatus.text = "Active — capturing clipboard via Shizuku"
+                }
             } else {
                 binding.tvMonitoringStatus.text = "Paused — service is stopped"
             }
@@ -218,39 +234,44 @@ class SettingsActivity : AppCompatActivity() {
  
     private fun setupSliderListeners() {
         binding.switchMonitoring.setOnCheckedChangeListener { buttonView, isChecked ->
-            // 1. Prevent Android's view state restoration from triggering this programmatically
             if (!buttonView.isPressed) return@setOnCheckedChangeListener
-        
-            // 2. Use .commit() to write to disk instantly before the app can be killed
             prefs.edit().putBoolean(KEY_MONITORING_ENABLED, isChecked).commit()
-            
-            checkAndApplyMonitoringStatus() // Updated line
+            checkAndApplyMonitoringStatus()
             
             val intent = Intent(this, nocom.rian.clipboardmanager.service.ClipboardService::class.java)
             if (isChecked) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(intent)
-                } else {
-                    startService(intent)
-                }
+                nocom.rian.clipboardmanager.service.ServiceStarter.start(this)
             } else {
                 stopService(intent)
             }
         }
 
-        // Add this to make the whole row clickable to fix Shizuku issues
         binding.monitoringContainer.setOnClickListener {
             val isShizukuAlive = try {
                 Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
             } catch (e: Exception) { false }
-            
-            if (!isShizukuAlive) {
+            val hookInstalled = nocom.rian.clipboardmanager.hook.LsposedBridge.isHookCurrentlyActive(this)
+
+            if (!isShizukuAlive && !hookInstalled) {
                 startActivity(Intent(this, PermissionActivity::class.java))
             } else {
                 binding.switchMonitoring.toggle()
             }
         }
 
+        binding.switchEngineLsposed.setOnCheckedChangeListener { buttonView, isChecked ->
+            if (!buttonView.isPressed) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_USE_LSPOSED_HOOK, isChecked).commit()
+            checkAndApplyMonitoringStatus()
+        }
+
+        binding.engineSwitchContainer.setOnClickListener {
+            val current = prefs.getBoolean(KEY_USE_LSPOSED_HOOK, true)
+            val next = !current
+            prefs.edit().putBoolean(KEY_USE_LSPOSED_HOOK, next).commit()
+            binding.switchEngineLsposed.isChecked = next
+            checkAndApplyMonitoringStatus()
+        }
         binding.switchFloatingOverlay.apply {
             isChecked = prefs.getBoolean(KEY_FLOATING_OVERLAY_ENABLED, false)
             setOnCheckedChangeListener { _, isChecked ->
@@ -1045,6 +1066,7 @@ class SettingsActivity : AppCompatActivity() {
         const val KEY_SENSITIVE_PACKAGES = "sensitive_packages"
         const val KEY_EXCLUDED_PACKAGES  = "excluded_packages"
         const val KEY_FLOATING_OVERLAY_ENABLED = "floating_overlay_enabled"
+        const val KEY_USE_LSPOSED_HOOK         = "use_lsposed_hook"
         // Display field toggles (expanded clip view)
         const val KEY_SHOW_FIELD_APP_NAME      = "show_field_app_name"
         const val KEY_SHOW_FIELD_PACKAGE       = "show_field_package"

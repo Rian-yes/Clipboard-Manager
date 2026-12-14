@@ -25,6 +25,9 @@
 -keep class android.app.IActivityManager$** { *; }
 -keep class android.app.IProcessObserver { *; }
 -keep class android.app.IProcessObserver$** { *; }
+-keep class nocom.rian.clipboardmanager.IClipboardUserService { *; }
+-keep class nocom.rian.clipboardmanager.IClipboardUserService$** { *; }
+-keep class nocom.rian.clipboardmanager.service.ClipboardUserService { *; }
 
 # ── Shizuku internals used directly or via reflection ────────────────────────
 -keep class rikka.shizuku.** { *; }
@@ -69,3 +72,7 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# ── libxposed API 102 Module ─────────────────────────────────────────────────
+-dontwarn io.github.libxposed.annotation.**
+-keep class nocom.rian.clipboardmanager.hook.** { *; }

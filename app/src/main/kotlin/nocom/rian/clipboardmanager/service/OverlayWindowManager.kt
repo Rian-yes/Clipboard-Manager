@@ -169,7 +169,11 @@ class OverlayWindowManager(
             }
         })
 
-        windowManager.addView(floatingButton, floatParams)
+        try {
+            windowManager.addView(floatingButton, floatParams)
+        } catch (e: Throwable) {
+            android.util.Log.e("OverlayWindowManager", "Failed to add floatingButton to windowManager", e)
+        }
     }
 
     /**
@@ -226,7 +230,11 @@ class OverlayWindowManager(
             PixelFormat.TRANSLUCENT
         )
 
-        windowManager.addView(removeZoneView, removeZoneParams)
+        try {
+            windowManager.addView(removeZoneView, removeZoneParams)
+        } catch (e: Throwable) {
+            android.util.Log.e("OverlayWindowManager", "Failed to add removeZoneView to windowManager", e)
+        }
     }
 
     /**
@@ -276,11 +284,19 @@ class OverlayWindowManager(
 
     fun removeAll() {
         floatingButton?.let {
-            if (it.isAttachedToWindow) windowManager.removeView(it)
+            try {
+                if (it.isAttachedToWindow) windowManager.removeView(it)
+            } catch (e: Throwable) {
+                android.util.Log.w("OverlayWindowManager", "Failed to remove floatingButton", e)
+            }
             floatingButton = null
         }
         removeZoneView?.let {
-            if (it.isAttachedToWindow) windowManager.removeView(it)
+            try {
+                if (it.isAttachedToWindow) windowManager.removeView(it)
+            } catch (e: Throwable) {
+                android.util.Log.w("OverlayWindowManager", "Failed to remove removeZoneView", e)
+            }
             removeZoneView = null
         }
     }

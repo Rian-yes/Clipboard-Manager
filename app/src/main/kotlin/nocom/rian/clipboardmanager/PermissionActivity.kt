@@ -1,5 +1,6 @@
 package nocom.rian.clipboardmanager
 
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -8,7 +9,10 @@ import android.view.View
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import nocom.rian.clipboardmanager.databinding.ActivityPermissionBinding
+import nocom.rian.clipboardmanager.hook.Entry
+import nocom.rian.clipboardmanager.hook.LsposedBridge
 import nocom.rian.clipboardmanager.service.ClipboardService
+import nocom.rian.clipboardmanager.service.ShizukuModeDetector
 import rikka.shizuku.Shizuku
 
 class PermissionActivity : AppCompatActivity() {
@@ -74,7 +78,16 @@ class PermissionActivity : AppCompatActivity() {
         val pm = getSystemService(android.os.PowerManager::class.java)
         updateBatteryStatusUi(pm.isIgnoringBatteryOptimizations(packageName))
     }
-    
+
+    private val hookStatusReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, intent: Intent) {
+            LsposedBridge.markActive(context)
+            runOnUiThread {
+                refreshLsposedStatus()
+            }
+        }
+    }
+
     // =========================================================================
     // 2. Lifecycle & Navigation Methods
     // =========================================================================
@@ -90,11 +103,22 @@ class PermissionActivity : AppCompatActivity() {
         Shizuku.addBinderReceivedListener(binderReceivedListener)
         Shizuku.addBinderDeadListener(binderDeadListener)
         Shizuku.addRequestPermissionResultListener(requestPermissionResultListener)
+
+        val hookFilter = android.content.IntentFilter().apply {
+            addAction(Entry.ACTION_HOOK_CLIP)
+            addAction(Entry.ACTION_HOOK_HEARTBEAT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(hookStatusReceiver, hookFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(hookStatusReceiver, hookFilter)
+        }
     
         setupClickListeners()
         
         // Initial Checks
         checkAndRefreshShizukuStatus()
+        refreshLsposedStatus()
         refreshNotificationStatus()
         refreshBatteryStatus()
         refreshOverlayStatus()
@@ -102,7 +126,9 @@ class PermissionActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        LsposedBridge.pingHook(this)
         checkAndRefreshShizukuStatus()
+        refreshLsposedStatus()
         refreshNotificationStatus()
         refreshBatteryStatus()
         refreshOverlayStatus()
@@ -117,8 +143,10 @@ class PermissionActivity : AppCompatActivity() {
         Shizuku.removeBinderReceivedListener(binderReceivedListener)
         Shizuku.removeBinderDeadListener(binderDeadListener)
         Shizuku.removeRequestPermissionResultListener(requestPermissionResultListener)
+        try {
+            unregisterReceiver(hookStatusReceiver)
+        } catch (_: Exception) {}
     }
-
     // =========================================================================
     // 3. User Interaction / UI Initialization
     // =========================================================================
@@ -265,28 +293,19 @@ class PermissionActivity : AppCompatActivity() {
                 }
             }
         }
+        refreshLsposedStatus()
     }
     
     private fun onPermissionGranted() {
-        val uid = try { Shizuku.getUid() } catch (e: Exception) { -1 }
-        val identity = when (uid) {
-            0    -> "Root (Full Access)"
-            1000 -> "System"
-            2000 -> "ADB / Shell"
-            else -> "Unknown Identity"
-        }
-        updateStatusUi(true, "Connected · $identity")
+        val mode = nocom.rian.clipboardmanager.service.ShizukuModeDetector.detectMode()
+        updateStatusUi(true, "Connected · ${mode.description}")
         binding.btnGrantShizuku.visibility = View.GONE
+        refreshLsposedStatus()
         startClipboardService()
     }
     
     private fun startClipboardService() {
-        val intent = Intent(this, ClipboardService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
+        nocom.rian.clipboardmanager.service.ServiceStarter.start(this)
     }
     
     private fun refreshNotificationStatus() {
@@ -303,7 +322,40 @@ class PermissionActivity : AppCompatActivity() {
         val pm = getSystemService(android.os.PowerManager::class.java)
         updateBatteryStatusUi(pm.isIgnoringBatteryOptimizations(packageName))
     }
-    
+
+    private fun checkIsHookActive(): Boolean {
+        return LsposedBridge.isHookCurrentlyActive(this)
+    }
+
+    private fun refreshLsposedStatus() {
+        val isHookActive = checkIsHookActive()
+
+        if (isHookActive) {
+            binding.lsposedSectionHeader.visibility = View.VISIBLE
+            binding.cardLsposed.visibility = View.VISIBLE
+            val isConfirmed = LsposedBridge.sessionCaptureConfirmed.get() || ClipboardService.isHookActive
+            binding.lsposedStatusText.text = if (isConfirmed) {
+                "Active · Capturing text and images via system hook"
+            } else {
+                "Module loaded · System hook armed (copy text to test)"
+            }
+            binding.lsposedStatusIcon.setImageResource(R.drawable.ic_check_circle)
+            binding.lsposedStatusIcon.imageTintList = android.content.res.ColorStateList.valueOf(
+                getColor(R.color.color_status_success)
+            )
+            binding.btnOpenLsposed.apply {
+                text = "Active"
+                isEnabled = false
+                visibility = View.VISIBLE
+            }
+            if (!ClipboardService.isRunning) {
+                startClipboardService()
+            }
+        } else {
+            binding.lsposedSectionHeader.visibility = View.GONE
+            binding.cardLsposed.visibility = View.GONE
+        }
+    }
     // =========================================================================
     // 5. UI Helpers / State Updaters
     // =========================================================================

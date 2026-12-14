@@ -40,19 +40,7 @@ class ClipboardTileService : TileService() {
         val serviceIntent = Intent(this, ClipboardService::class.java)
 
         if (newState) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    // Modern approach: Use the explicit TileService foreground start handler 
-                    // to safely pass background start restriction tokens to the system
-                    startForegroundService(serviceIntent)
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(serviceIntent)
-                } else {
-                    startService(serviceIntent)
-                }
-            } catch (e: Exception) {
-                Log.e("ClipboardTileService", "Failed to start service from tile", e)
-            }
+            ServiceStarter.start(this)
         } else {
             try {
                 stopService(serviceIntent)
@@ -91,7 +79,7 @@ class ClipboardTileService : TileService() {
                 tile.state = Tile.STATE_UNAVAILABLE
                 tile.label = "Clipboard"
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "No Shizuku"
+                    tile.subtitle = if (ClipboardService.isHookActive) "Stopped" else "Offline"
                 }
             }
             else -> {

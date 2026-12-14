@@ -53,8 +53,8 @@ android {
         applicationId = "nocom.rian.clipboardmanager"
         minSdk = 29 
         targetSdk = 36  
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
         vectorDrawables { 
@@ -65,6 +65,9 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17 
         targetCompatibility = JavaVersion.VERSION_17 
+    }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     buildTypes {
@@ -115,6 +118,7 @@ android {
             resources.merges.add("commonMain/default/manifest")
             resources.merges.add("nonJvmMain/default/manifest")
             resources.merges.add("nativeMain/default/manifest")
+            resources.merges.add("META-INF/xposed/*")
         }
     }
 }
@@ -157,7 +161,8 @@ dependencies {
     implementation("androidx.room:room-ktx:$room_version")
     ksp("androidx.room:room-compiler:$room_version") 
 
-    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:+")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
+    compileOnly("io.github.libxposed:api:102.0.0")
     
     val lifecycle_version = "2.8.4"
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:$lifecycle_version")
