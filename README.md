@@ -35,14 +35,10 @@ Starting in Android 10, standard applications are restricted from reading clipbo
 * **Text Clips:** Captures plain text, formatted strings, and URLs.
 * **Image Clips:** Extracts and saves image payloads into dedicated app storage, associating the record with the generated file path.
 
-### 3. Storage Schema & Optional Logged Fields
-Clips are persisted in a local Room SQLite database (`AppDatabase.kt`, table `clipboardmanager` defined in `ClipboardItem.kt`):
-* **Core Fields (Always Stored):** `id` (primary key), `date` (`yyyy-MM-dd`), `time` (`HH:mm:ss`), `timestamp` (epoch ms), `clip` (text content), `mime_type` (e.g., `text/plain`, `image/png`), and status flags (`is_pinned`, `is_sensitive`, `is_favorite`).
-* **Optional Media & Organization Fields:** `label` (custom tag), `image_hash` (SHA-256 content hash for image deduplication), and `file_path` (local path to saved image binaries).
-* **Optional Context Metadata Fields (Toggleable):** Each of the following fields can be individually enabled or disabled in **Settings** (`log_field_*` preferences in `ClipboardService.kt` / `SettingsActivity.kt`):
-  * `appName` & `packageName` — Source application display name and package identifier.
-  * `window_label` & `activity_name` — Active window title and foreground activity name.
-  * `previous_app_name`, `previous_package_name`, `previous_window_label`, & `previous_activity_name` — Context of the app used immediately *before* the copy occurred.
+### 3. Storage & Optional Logged Fields
+Clips are stored in a local Room SQLite database (`clipboardmanager` table):
+* **Core Fields:** `clip`, `date`, `time`, `timestamp`, `mime_type`, and status flags (`is_pinned`, `is_sensitive`, `is_favorite`).
+* **Optional Fields:** `label`, `image_hash` (SHA-256), `file_path` (images), and toggleable context metadata (`appName`, `packageName`, `window_label`, `activity_name`, and `previous_*` fields) controlled in **Settings**.
 
 ### 4. Duplicate Detection & Rapid Filtering
 To prevent clutter from rapid double-copies or repeated system broadcasts, the service checks incoming content and image hashes against recent entries, refreshing existing timestamps or ignoring duplicate events within a short debounce window.
@@ -64,10 +60,7 @@ To prevent clutter from rapid double-copies or repeated system broadcasts, the s
 * **`PermissionActivity.kt`**: Centralized onboarding screen to check and request Shizuku binder authorization, notification permissions, overlay draw permissions, and battery optimization exclusions.
 
 ### 2. Background Services, Overlay & LSPosed Hook
-* **`hook/` (`Entry.kt`, `LsposedBridge.kt`, `Common.kt`)**: Integrated LSPosed (`libxposed`) module that hooks `system_server` to capture clipboard events and self-hooks `LsposedBridge.isModuleActive()` to report active status to `ClipboardService`.
-  * **Invisible When Disabled:** All LSPosed UI (the status card in `PermissionActivity` and the engine switcher in `SettingsActivity`) is completely hidden (`View.GONE`) unless `LsposedBridge.isHookCurrentlyActive()` returns `true`.
-  * **Boot-Scoped Detection & Heartbeat:** Activation is verified via in-memory session confirmation, the `isModuleActive()` self-hook, or a boot-scoped `SharedPreferences` flag (`hook_confirmed_boot` tied to `BOOT_COUNT`), and can be probed live via `ACTION_HOOK_PING` / `ACTION_HOOK_HEARTBEAT`.
-  * **Optional Shizuku Fallback:** When the LSPosed hook is active and preferred, Shizuku becomes optional and Shizuku-missing prompts are suppressed.
+* **`hook/` (`Entry.kt`, `LsposedBridge.kt`, `Common.kt`)**: Integrated LSPosed (`libxposed`) module that hooks `system_server` to capture clipboard events. All LSPosed UI remains hidden when the hook is inactive, and Shizuku becomes an optional fallback when the hook is active.
 * **`ClipboardService.kt`**: The primary foreground service that listens for system clipboard change events, extracts clip contents and context metadata, enforces deduplication and retention rules, evaluates automation triggers, and optionally broadcasts outbound intents.
 * **`OverlayWindowManager.kt`**: Manages the floating quick-access trigger button on top of other apps, handling touch interactions, drag-and-snap animations, and dismiss drop zones.
 * **`ClipboardTileService.kt`**: Quick Settings tile implementation allowing users to toggle clipboard monitoring directly from the system shade with real-time state synchronization.
