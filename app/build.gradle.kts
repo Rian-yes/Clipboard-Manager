@@ -14,7 +14,13 @@ if (keystorePropsFile.exists()) {
     keystoreProps.load(FileInputStream(keystorePropsFile))
 }
 
-val hasValidSigningProps = keystorePropsFile.exists().also { exists ->
+val envKeystorePath = System.getenv("KEYSTORE_PATH")
+val envKeystorePassword = System.getenv("KEYSTORE_PASSWORD")
+val envKeyAlias = System.getenv("KEY_ALIAS")
+val envKeyPassword = System.getenv("KEY_PASSWORD")
+val hasEnvSigning = listOf(envKeystorePath, envKeystorePassword, envKeyAlias, envKeyPassword).all { !it.isNullOrBlank() }
+
+val hasValidSigningProps = hasEnvSigning || keystorePropsFile.exists().also { exists ->
     if (exists) {
         FileInputStream(keystorePropsFile).use { keystoreProps.load(it) }
     }
@@ -41,10 +47,17 @@ android {
     signingConfigs {
         if (hasValidSigningProps) {
             create("release") {
-                storeFile = rootProject.file(keystoreProps["storeFile"] as String)
-                storePassword = keystoreProps["storePassword"] as String
-                keyAlias = keystoreProps["keyAlias"] as String
-                keyPassword = keystoreProps["keyPassword"] as String
+                if (hasEnvSigning) {
+                    storeFile = file(envKeystorePath!!)
+                    storePassword = envKeystorePassword!!
+                    keyAlias = envKeyAlias!!
+                    keyPassword = envKeyPassword!!
+                } else {
+                    storeFile = rootProject.file(keystoreProps["storeFile"] as String)
+                    storePassword = keystoreProps["storePassword"] as String
+                    keyAlias = keystoreProps["keyAlias"] as String
+                    keyPassword = keystoreProps["keyPassword"] as String
+                }
             }
         }
     }
