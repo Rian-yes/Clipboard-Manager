@@ -2,6 +2,17 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Mark as pre-release'
+        type: boolean
+        required: true
+        default: true
+      release_notes:
+        description: 'Release notes (optional)'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -58,4 +69,6 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}
+          prerelease: ${{ inputs.prerelease }}
+          body: ${{ inputs.release_notes }}
           files: ClipboardManager-${{ steps.version.outputs.tag }}.apk
