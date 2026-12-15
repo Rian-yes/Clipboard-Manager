@@ -37,20 +37,6 @@ class Entry : XposedModule() {
         } catch (ignored: Throwable) {}
     }
 
-    override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
-        if (param.packageName == Common.PKG) {
-            try {
-                val cl = param.defaultClassLoader
-                val clazz = cl.loadClass("nocom.rian.clipboardmanager.hook.LsposedBridge")
-                val method = clazz.getDeclaredMethod("isModuleActive")
-                hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept { java.lang.Boolean.TRUE }
-                both(Log.INFO, "self-hook active: isModuleActive -> true")
-            } catch (t: Throwable) {
-                both(Log.ERROR, "self-hook failed", t)
-            }
-        }
-    }
-
     override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
         try {
             install(param.classLoader)

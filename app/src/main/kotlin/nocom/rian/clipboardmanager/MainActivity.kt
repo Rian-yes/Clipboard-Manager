@@ -74,6 +74,11 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         applyManualEntryVisibility()
         checkAndShowShizukuStatus()
+        nocom.rian.clipboardmanager.hook.LsposedBridge.checkHookStatus(this) { status ->
+            if (status == nocom.rian.clipboardmanager.hook.HookStatus.ACTIVE && !isFinishing && !isDestroyed) {
+                runOnUiThread { checkAndShowShizukuStatus() }
+            }
+        }
         clipboardAdapter.setDisplayConfig(buildDisplayConfig())
         checkOverlayPermissionGuard()
     }

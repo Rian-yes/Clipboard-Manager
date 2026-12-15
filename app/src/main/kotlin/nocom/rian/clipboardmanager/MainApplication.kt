@@ -34,6 +34,8 @@ class MainApplication : Application() {
             }
         }
 
+        nocom.rian.clipboardmanager.hook.LsposedBridge.init(this)
+
         val prefs = getSharedPreferences("clipboard_settings", android.content.Context.MODE_PRIVATE)
         val monitoringEnabled = prefs.getBoolean("monitoring_enabled", true)
         val isHookActive = nocom.rian.clipboardmanager.hook.LsposedBridge.isHookCurrentlyActive(this)

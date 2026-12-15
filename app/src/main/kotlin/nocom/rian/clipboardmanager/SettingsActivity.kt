@@ -124,7 +124,16 @@ class SettingsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         prefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
-        nocom.rian.clipboardmanager.hook.LsposedBridge.pingHook(this)
+        nocom.rian.clipboardmanager.hook.LsposedBridge.checkHookStatus(this) { status ->
+            if (!isFinishing && !isDestroyed) {
+                runOnUiThread {
+                    checkAndApplyMonitoringStatus()
+                    if (status == nocom.rian.clipboardmanager.hook.HookStatus.REBOOT_REQUIRED) {
+                        binding.tvEngineSwitchSubtitle.text = "LSPosed enabled, not loaded (reboot required)"
+                    }
+                }
+            }
+        }
         
         // Refresh UI state dynamically in case Shizuku status changed
         checkAndApplyMonitoringStatus()
