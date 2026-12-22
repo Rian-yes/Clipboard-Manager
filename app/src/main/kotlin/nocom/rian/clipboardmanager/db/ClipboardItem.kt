@@ -2,12 +2,22 @@ package nocom.rian.clipboardmanager.db
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@Entity(tableName = "clipboardmanager")
+@Entity(
+    tableName = "clipboardmanager",
+    indices = [
+        Index(value = ["is_pinned", "timestamp"], name = "idx_clips_pinned_timestamp"),
+        Index(value = ["timestamp"], name = "idx_clips_timestamp"),
+        Index(value = ["is_favorite"], name = "idx_clips_favorite"),
+        Index(value = ["is_sensitive"], name = "idx_clips_sensitive"),
+        Index(value = ["mime_type"], name = "idx_clips_mime_type")
+    ]
+)
 data class ClipboardItem(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
     @ColumnInfo(name = "date") val date: String = getCurrentDate(),

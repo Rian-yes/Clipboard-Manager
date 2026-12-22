@@ -66,8 +66,8 @@ android {
         applicationId = "nocom.rian.clipboardmanager"
         minSdk = 29 
         targetSdk = 36  
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 5
+        versionName = "1.3.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
         vectorDrawables { 
@@ -172,7 +172,12 @@ dependencies {
     val room_version = "2.6.1"
     implementation("androidx.room:room-runtime:$room_version")
     implementation("androidx.room:room-ktx:$room_version")
-    ksp("androidx.room:room-compiler:$room_version") 
+    implementation("androidx.room:room-paging:$room_version")
+    ksp("androidx.room:room-compiler:$room_version")
+
+    // Paging 3 (Lazy loading)
+    val paging_version = "3.2.1"
+    implementation("androidx.paging:paging-runtime-ktx:$paging_version") 
 
     implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
     compileOnly("io.github.libxposed:api:102.0.0")

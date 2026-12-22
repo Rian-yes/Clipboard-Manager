@@ -1,6 +1,8 @@
 package nocom.rian.clipboardmanager.db
 
+import androidx.paging.PagingSource
 import androidx.room.*
+import androidx.sqlite.db.SupportSQLiteQuery
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -14,11 +16,41 @@ interface ClipboardDao {
     @Delete
     suspend fun delete(item: ClipboardItem)
 
+    @Query("DELETE FROM clipboardmanager WHERE id = :id")
+    suspend fun deleteById(id: Int)
+
+    @Query("DELETE FROM clipboardmanager WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Int>)
+
     @Query("SELECT COUNT(*) FROM clipboardmanager")
     suspend fun getTotalClipCount(): Int
     
     @Query("SELECT * FROM clipboardmanager WHERE id = :id LIMIT 1")
     suspend fun findById(id: Int): ClipboardItem?
+
+    @RawQuery(observedEntities = [ClipboardItem::class, ClipboardItemFts::class])
+    fun getPagedSummaries(query: SupportSQLiteQuery): PagingSource<Int, ClipboardSummary>
+
+    @RawQuery(observedEntities = [ClipboardItem::class, ClipboardItemFts::class])
+    fun observeCount(query: SupportSQLiteQuery): Flow<Int>
+
+    @RawQuery
+    suspend fun getIds(query: SupportSQLiteQuery): List<Int>
+
+    @RawQuery
+    suspend fun getScrollBubbleInfo(query: SupportSQLiteQuery): ScrollBubbleInfo?
+
+    @Query("SELECT file_path FROM clipboardmanager WHERE file_path IS NOT NULL")
+    suspend fun getAllFilePaths(): List<String>
+
+    @Query("SELECT file_path FROM clipboardmanager WHERE id IN (:ids) AND mime_type LIKE 'image/%' AND file_path IS NOT NULL")
+    suspend fun getImagePathsForIds(ids: List<Int>): List<String>
+
+    @Query("SELECT COUNT(*) FROM clipboardmanager WHERE id IN (:ids) AND is_pinned = 0")
+    suspend fun countUnpinnedInIds(ids: List<Int>): Int
+
+    @Query("UPDATE clipboardmanager SET is_pinned = :pinned WHERE id IN (:ids)")
+    suspend fun updatePinStatusForIds(ids: List<Int>, pinned: Boolean)
     
     @Query("SELECT * FROM clipboardmanager ORDER BY is_pinned DESC, timestamp DESC")
     fun getAllClips(): Flow<List<ClipboardItem>>

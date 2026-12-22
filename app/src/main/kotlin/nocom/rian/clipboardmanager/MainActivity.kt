@@ -13,18 +13,25 @@ import android.widget.Toast
 import android.widget.AutoCompleteTextView
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.paging.LoadState
 import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import nocom.rian.clipboardmanager.databinding.ActivityMainBinding
-import nocom.rian.clipboardmanager.db.ClipboardItem
+import nocom.rian.clipboardmanager.db.ClipboardSummary
 import nocom.rian.clipboardmanager.service.ClipboardService
 import nocom.rian.clipboardmanager.ui.ClipDisplayConfig
 import nocom.rian.clipboardmanager.ui.ClipboardAdapter
 import nocom.rian.clipboardmanager.ui.ClipboardViewModel
+import nocom.rian.clipboardmanager.ui.ScrollBubbleFormatter
 import rikka.shizuku.Shizuku
 
 class MainActivity : AppCompatActivity() {
@@ -38,6 +45,9 @@ class MainActivity : AppCompatActivity() {
     
     // Guard flag to prevent calculation feedback loops on large datasets (9,000+ items)
     private var isDraggingScrollbar = false
+    private var dateBubbleJob: Job? = null
+    private var lastRequestedViewport: Pair<Int, Int>? = null
+    private var viewportRetryCount = 0
 
     // =========================================================================
     // 1. Activity Lifecycle & System Overrides
@@ -111,6 +121,11 @@ class MainActivity : AppCompatActivity() {
     }
 
 
+    override fun onDestroy() {
+        dateBubbleJob?.cancel()
+        super.onDestroy()
+    }
+
     // =========================================================================
     // 2. UI & Component Initialization
     // =========================================================================
@@ -118,25 +133,9 @@ class MainActivity : AppCompatActivity() {
     private fun setupRecyclerView() {
         clipboardAdapter = ClipboardAdapter(
             onPinClick       = { item -> viewModel.togglePin(item) },
-            onExpandClick    = { id   -> viewModel.toggleExpand(id) },
+            onExpandClick    = { item -> viewModel.toggleExpand(item) },
             onLongClick      = { item -> viewModel.toggleSelection(item) },
-            onDeleteClick    = { item ->
-                val isImage = item.mimeType?.startsWith("image/") == true
-    
-                viewModel.delete(item, deleteFile = false)
-    
-                val snackbar = Snackbar.make(binding.root, "Clip deleted", Snackbar.LENGTH_LONG)
-                snackbar.setAction("Undo") { viewModel.restoreClip(item) }
-    
-                snackbar.addCallback(object : com.google.android.material.snackbar.Snackbar.Callback() {
-                    override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
-                        if (event != DISMISS_EVENT_ACTION && isImage) {
-                            viewModel.deleteImageFile(item)
-                        }
-                    }
-                })
-                snackbar.show()
-            },
+            onDeleteClick    = { item -> showUndoDeleteSnackbar(item) },
             onCopyClick      = { item -> handleCopyAction(item) },
             onFavoriteClick  = { item -> viewModel.toggleFavorite(item) },
             onSensitiveClick = { item -> viewModel.toggleSensitive(item) },
@@ -148,7 +147,7 @@ class MainActivity : AppCompatActivity() {
                         .putExtra(EditClipActivity.EXTRA_ITEM_ID, item.id)
                 )
             },
-            onShareClick     = { item -> nocom.rian.clipboardmanager.ui.shareClip(this, item) }
+            onShareClick     = { item -> viewModel.shareSummary(this, item) }
         )
     
         binding.recyclerView.apply {
@@ -160,13 +159,13 @@ class MainActivity : AppCompatActivity() {
             clipboardAdapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
                 override fun onItemRangeMoved(fromPosition: Int, toPosition: Int, itemCount: Int) {
                     val lm = layoutManager as? LinearLayoutManager
-                    if (toPosition == 0 && lm?.findFirstCompletelyVisibleItemPosition() == 0) {
+                    if (!isDraggingScrollbar && toPosition == 0 && lm != null && lm.findFirstVisibleItemPosition() <= 1) {
                         post { lm.scrollToPositionWithOffset(0, 0) }
                     }
                 }
                 override fun onItemRangeInserted(positionStart: Int, itemCount: Int) {
                     val lm = layoutManager as? LinearLayoutManager
-                    if (positionStart == 0 && lm?.findFirstCompletelyVisibleItemPosition() == 0) {
+                    if (!isDraggingScrollbar && positionStart == 0 && lm != null && lm.findFirstVisibleItemPosition() <= 1) {
                         post { lm.scrollToPositionWithOffset(0, 0) }
                     }
                 }
@@ -184,8 +183,16 @@ class MainActivity : AppCompatActivity() {
         val dateBubble = binding.scrollbarDateBubble
     
         recycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE && !isDraggingScrollbar) {
+                    ensureVisibleItemsLoaded(recyclerView, resetGuard = true)
+                }
+            }
+
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                 if (isDraggingScrollbar) return
+                lastRequestedViewport = null
+                viewportRetryCount = 0
     
                 val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
                 val totalItemCount = lm.itemCount
@@ -226,6 +233,9 @@ class MainActivity : AppCompatActivity() {
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     isDraggingScrollbar = true
+                    lastRequestedViewport = null
+                    viewportRetryCount = 0
+                    clipboardAdapter.setFastDragging(true)
                     thumb.isPressed = true
                     dateBubbleCard.visibility = View.VISIBLE
                     handleScrollbarTouch(event.y, maxTrackHeight, lm, totalItemCount, thumb, dateBubbleCard, dateBubble)
@@ -237,8 +247,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     isDraggingScrollbar = false
+                    clipboardAdapter.setFastDragging(false)
+                    dateBubbleJob?.cancel()
                     thumb.isPressed = false
                     dateBubbleCard.visibility = View.INVISIBLE
+                    recycler.post { ensureVisibleItemsLoaded(recycler, resetGuard = true) }
                     true
                 }
                 else -> false
@@ -266,20 +279,21 @@ class MainActivity : AppCompatActivity() {
     
         lm.scrollToPositionWithOffset(targetPosition, 0)
     
-        // Pull item data matching the current target scroll index location
-        val item = clipboardAdapter.currentList.getOrNull(targetPosition)
+        // Peek already-loaded item without triggering page loads for dragged-over rows
+        val item = clipboardAdapter.peek(targetPosition)
+        val sortOrder = viewModel.sortOrder.value
         if (item != null) {
-            val itemCalendar = java.util.Calendar.getInstance().apply { timeInMillis = item.timestamp }
-            val currentCalendar = java.util.Calendar.getInstance()
-            
-            // Dynamic condition validation checking if item year matches current device year
-            val formatPattern = if (itemCalendar.get(java.util.Calendar.YEAR) == currentCalendar.get(java.util.Calendar.YEAR)) {
-                "dd MMM"       // Current year -> e.g., "14 Oct"
-            } else {
-                "dd MMM yyyy"  // Different year -> e.g., "14 Oct 2025"
+            dateBubbleJob?.cancel()
+            dateBubble.text = ScrollBubbleFormatter.format(item, sortOrder)
+        } else {
+            dateBubbleJob?.cancel()
+            dateBubbleJob = lifecycleScope.launch {
+                delay(45L)
+                val info = viewModel.getScrollBubbleInfo(targetPosition) ?: return@launch
+                if (isDraggingScrollbar) {
+                    dateBubble.text = ScrollBubbleFormatter.format(info, sortOrder)
+                }
             }
-            
-            dateBubble.text = java.text.SimpleDateFormat(formatPattern, java.util.Locale.getDefault()).format(java.util.Date(item.timestamp))
         }
     
         // Anchor calculation logic positions the bubble card centered with the thumb
@@ -304,12 +318,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnPinSelected.setOnClickListener { viewModel.togglePinSelectedClips() }
     
         binding.btnSelectAll.setOnClickListener {
-            val allIds = (viewModel.filteredClips.value ?: emptyList()).map { it.id }.toSet()
-            if (viewModel.selectedIds.value == allIds) {
-                viewModel.clearSelection()
-            } else {
-                viewModel.selectAll(viewModel.filteredClips.value ?: emptyList())
-            }
+            viewModel.selectAllCurrentFilter()
         }
     
         binding.editSearchInput.addTextChangedListener(object : android.text.TextWatcher {
@@ -367,29 +376,19 @@ class MainActivity : AppCompatActivity() {
             override fun getSwipeDirs(
                 recyclerView: RecyclerView,
                 viewHolder: RecyclerView.ViewHolder
-            ): Int = if (viewModel.isSelectionMode.value) 0
-                     else super.getSwipeDirs(recyclerView, viewHolder)
+            ): Int {
+                val pos = viewHolder.bindingAdapterPosition
+                return if (viewModel.isSelectionMode.value ||
+                    pos == RecyclerView.NO_POSITION ||
+                    clipboardAdapter.peek(pos) == null
+                ) 0 else super.getSwipeDirs(recyclerView, viewHolder)
+            }
 
             override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
                 val position = viewHolder.bindingAdapterPosition
                 if (position == RecyclerView.NO_POSITION) return
-                val item = clipboardAdapter.currentList.getOrNull(position) ?: return
-                val isImage = item.mimeType?.startsWith("image/") == true
-
-                viewModel.delete(item, deleteFile = false)
-
-                val snackbar = Snackbar.make(binding.root, "Clip deleted", Snackbar.LENGTH_LONG)
-                snackbar.setAction("Undo") { viewModel.restoreClip(item) }
-
-                snackbar.addCallback(object : com.google.android.material.snackbar.Snackbar.Callback() {
-                    override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
-                        if (event != DISMISS_EVENT_ACTION && isImage) {
-                            viewModel.deleteImageFile(item)
-                        }
-                    }
-                })
-                
-                snackbar.show()
+                val item = clipboardAdapter.peek(position) ?: return
+                showUndoDeleteSnackbar(item)
             }
 
             override fun onChildDraw(
@@ -467,51 +466,129 @@ class MainActivity : AppCompatActivity() {
     // 3. LiveData & State Observers
     // =========================================================================
 
-    private fun observeViewModel() {
-        viewModel.filteredClips.observe(this) { clips ->
-            clips?.let { list ->
-                val isNewItemAdded = list.size > previousClipCount
-                previousClipCount = list.size
-    
-                // Ensure this ID matches the exact id given to your empty state layout in activity_main.xml
-                binding.emptyStateView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-    
-                clipboardAdapter.submitList(list) {
-                    if (isNewItemAdded) binding.recyclerView.scrollToPosition(0)
+    private fun showUndoDeleteSnackbar(item: ClipboardSummary) {
+        viewModel.delete(item, deleteFile = false) { fullItem ->
+            val isImage = fullItem.mimeType?.startsWith("image/") == true
+            val snackbar = Snackbar.make(binding.root, "Clip deleted", Snackbar.LENGTH_LONG)
+            snackbar.setAction("Undo") { viewModel.restoreClip(fullItem) }
+
+            snackbar.addCallback(object : Snackbar.Callback() {
+                override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
+                    if (event != DISMISS_EVENT_ACTION && isImage) {
+                        viewModel.deleteImageFile(fullItem)
+                    }
                 }
+            })
+            snackbar.show()
+        }
+    }
+
+    private fun ensureVisibleItemsLoaded(recyclerView: RecyclerView, resetGuard: Boolean = false) {
+        if (isDraggingScrollbar) return
+        val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
+        val first = lm.findFirstVisibleItemPosition()
+        val last = lm.findLastVisibleItemPosition()
+        if (first == RecyclerView.NO_POSITION || last == RecyclerView.NO_POSITION) return
+        val viewport = first to last
+        if (resetGuard) {
+            viewportRetryCount = 0
+        } else if (lastRequestedViewport == viewport && viewportRetryCount >= 2) {
+            return
+        }
+        if (clipboardAdapter.requestLoadForRange(first, last)) {
+            if (lastRequestedViewport == viewport) viewportRetryCount++ else viewportRetryCount = 1
+            lastRequestedViewport = viewport
+        } else {
+            lastRequestedViewport = null
+            viewportRetryCount = 0
+        }
+    }
+
+    private fun observeViewModel() {
+        clipboardAdapter.addLoadStateListener { loadStates ->
+            val isEmpty = loadStates.refresh is LoadState.NotLoading && clipboardAdapter.itemCount == 0
+            binding.emptyStateView.visibility = if (isEmpty) View.VISIBLE else View.GONE
+
+            // If a jump/prepend/append finished somewhere else while visible rows are still placeholders,
+            // request the exact viewport the user is currently looking at.
+            val allIdle = loadStates.refresh is LoadState.NotLoading &&
+                loadStates.prepend is LoadState.NotLoading &&
+                loadStates.append is LoadState.NotLoading
+            if (allIdle && !isDraggingScrollbar && clipboardAdapter.itemCount > 0) {
+                binding.recyclerView.post { ensureVisibleItemsLoaded(binding.recyclerView) }
             }
         }
 
         lifecycleScope.launch {
-            viewModel.selectedIds.collect { ids ->
-                clipboardAdapter.setSelectedIds(ids)
-        
-                val count = ids.size
-                val selectedItems = (viewModel.filteredClips.value ?: emptyList()).filter { ids.contains(it.id) }
-                val allPinned = selectedItems.isNotEmpty() && selectedItems.all { it.isPinned }
-        
-                binding.btnPinSelected.text    = if (allPinned) "Unpin $count items" else "Pin $count items"
-                binding.btnDeleteSelected.text = "Delete $count items"
-        
-                val totalVisible = viewModel.filteredClips.value?.size ?: 0
-                binding.btnSelectAll.text = if (ids.size == totalVisible && totalVisible > 0) "Deselect All" else "Select All"
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    viewModel.pagedClips.collectLatest { pagingData ->
+                        clipboardAdapter.submitData(pagingData)
+                    }
+                }
+
+                launch {
+                    viewModel.filteredCount.collect { total ->
+                        val isNewItemAdded = previousClipCount > 0 && total > previousClipCount
+                        previousClipCount = total
+
+                        val ids = viewModel.selectedIds.value
+                        binding.btnSelectAll.text =
+                            if (total > 0 && ids.size == total) "Deselect All" else "Select All"
+
+                        if (isNewItemAdded && !isDraggingScrollbar) {
+                            val lm = binding.recyclerView.layoutManager as? LinearLayoutManager
+                            if (lm != null && lm.findFirstVisibleItemPosition() <= 1) {
+                                binding.recyclerView.scrollToPosition(0)
+                            }
+                        }
+                    }
+                }
+
+                launch {
+                    viewModel.selectedIds.collect { ids ->
+                        clipboardAdapter.setSelectedIds(ids)
+
+                        val count = ids.size
+                        val allPinned = viewModel.selectedAllPinned.value
+                        binding.btnPinSelected.text = if (allPinned) "Unpin $count items" else "Pin $count items"
+                        binding.btnDeleteSelected.text = "Delete $count items"
+
+                        val totalVisible = viewModel.filteredCount.value
+                        binding.btnSelectAll.text =
+                            if (count == totalVisible && totalVisible > 0) "Deselect All" else "Select All"
+                    }
+                }
+
+                launch {
+                    viewModel.selectedAllPinned.collect { allPinned ->
+                        val count = viewModel.selectedIds.value.size
+                        if (count > 0) {
+                            binding.btnPinSelected.text = if (allPinned) "Unpin $count items" else "Pin $count items"
+                        }
+                    }
+                }
+
+                launch {
+                    viewModel.expandedIds.collect { ids -> clipboardAdapter.setExpandedIds(ids) }
+                }
+
+                launch {
+                    viewModel.expandedFullTexts.collect { texts -> clipboardAdapter.setExpandedFullTexts(texts) }
+                }
+
+                launch {
+                    viewModel.isSelectionMode.collect { isInSelectionMode ->
+                        binding.btnDeleteSelected.visibility = if (isInSelectionMode) View.VISIBLE else View.GONE
+                        binding.btnPinSelected.visibility    = if (isInSelectionMode) View.VISIBLE else View.GONE
+                        binding.selectAllLayout.visibility   = if (isInSelectionMode) View.VISIBLE else View.GONE
+                    }
+                }
+
+                launch {
+                    viewModel.revealedSensitiveIds.collect { ids -> clipboardAdapter.setRevealedIds(ids) }
+                }
             }
-        }
-    
-        lifecycleScope.launch {
-            viewModel.expandedIds.collect { ids -> clipboardAdapter.setExpandedIds(ids) }
-        }
-    
-        lifecycleScope.launch {
-            viewModel.isSelectionMode.collect { isInSelectionMode ->
-                binding.btnDeleteSelected.visibility = if (isInSelectionMode) View.VISIBLE else View.GONE
-                binding.btnPinSelected.visibility    = if (isInSelectionMode) View.VISIBLE else View.GONE
-                binding.selectAllLayout.visibility   = if (isInSelectionMode) View.VISIBLE else View.GONE
-            }
-        }
-        
-        lifecycleScope.launch {
-            viewModel.revealedSensitiveIds.collect { ids -> clipboardAdapter.setRevealedIds(ids) }
         }
     }
 
@@ -708,7 +785,7 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun showLabelDialog(item: ClipboardItem) {
+    private fun showLabelDialog(item: ClipboardSummary) {
         val input = android.widget.EditText(this).apply {
             setText(item.label)
             hint = "Enter a label..."
@@ -810,14 +887,15 @@ class MainActivity : AppCompatActivity() {
     // 6. Presentation Helpers & Data Transporters
     // =========================================================================
 
-    private fun handleCopyAction(item: ClipboardItem) {
-        viewModel.copyToClipboard(this, item)
-        val message = if (item.mimeType?.startsWith("image/") == true) {
-            "Image copied to clipboard!"
-        } else {
-            "Copied to clipboard!"
+    private fun handleCopyAction(item: ClipboardSummary) {
+        viewModel.copyToClipboard(this, item) {
+            val message = if (item.isImage) {
+                "Image copied to clipboard!"
+            } else {
+                "Copied to clipboard!"
+            }
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         }
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
     private fun updateFilterIndicator() {

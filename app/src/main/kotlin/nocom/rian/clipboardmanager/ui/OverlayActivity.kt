@@ -14,13 +14,20 @@ import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.paging.LoadState
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import nocom.rian.clipboardmanager.R
 import nocom.rian.clipboardmanager.EditClipActivity
-import nocom.rian.clipboardmanager.db.ClipboardItem
-import androidx.appcompat.app.AlertDialog
+import nocom.rian.clipboardmanager.db.ClipboardSummary
 
 class OverlayActivity : AppCompatActivity() {
 
@@ -28,12 +35,11 @@ class OverlayActivity : AppCompatActivity() {
     private val viewModel: ClipboardViewModel by viewModels()
     private lateinit var overlayAdapter: ClipboardAdapter
     
-    // Tracks currently expanded items via long-click
-    private val expandedItemIds = mutableSetOf<Int>()
-    private val revealedItemIds = mutableSetOf<Int>()
-
     // Guard flag to safely process fast scrolling transitions across heavy lists
     private var isDraggingScrollbar = false
+    private var dateBubbleJob: Job? = null
+    private var lastRequestedViewport: Pair<Int, Int>? = null
+    private var viewportRetryCount = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,6 +62,11 @@ class OverlayActivity : AppCompatActivity() {
         super.onStop()
         // Restore the floating trigger when the user navigates away or closes this activity
         sendTriggerVisibilityBroadcast(isVisible = true)
+    }
+
+    override fun onDestroy() {
+        dateBubbleJob?.cancel()
+        super.onDestroy()
     }
     
     private fun sendTriggerVisibilityBroadcast(isVisible: Boolean) {
@@ -93,35 +104,34 @@ class OverlayActivity : AppCompatActivity() {
     
         overlayAdapter = ClipboardAdapter(
             onPinClick       = { item -> viewModel.togglePin(item) },
-            onExpandClick    = { id   -> toggleExpansion(id) },
-            onLongClick      = { item -> toggleExpansion(item.id) },
+            onExpandClick    = { item -> viewModel.toggleExpand(item) },
+            onLongClick      = { item -> viewModel.toggleExpand(item) },
             onDeleteClick    = { item -> viewModel.delete(item, deleteFile = true) },
             onCopyClick      = { item ->
-                viewModel.copyToClipboard(this, item)
-                val isImage = item.mimeType?.startsWith("image/") == true
-                Toast.makeText(
-                    this,
-                    if (isImage) "Image copied to clipboard" else "Copied to clipboard",
-                    Toast.LENGTH_SHORT
-                ).show()
-                finish()
+                viewModel.copyToClipboard(this, item) {
+                    Toast.makeText(
+                        this,
+                        if (item.isImage) "Image copied to clipboard" else "Copied to clipboard",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    finish()
+                }
             },
             onFavoriteClick  = { item -> viewModel.toggleFavorite(item) },
             onSensitiveClick = { item -> viewModel.toggleSensitive(item) },
             onLabelEditClick = { item -> showLabelDialog(item) },
-            onRevealClick    = { id   -> toggleReveal(id) },
+            onRevealClick    = { id   -> viewModel.toggleRevealSensitive(id) },
             onEditClick      = { item ->
                 startActivity(
-                    android.content.Intent(this, EditClipActivity::class.java).apply {
+                    Intent(this, EditClipActivity::class.java).apply {
                         putExtra(EditClipActivity.EXTRA_ITEM_ID, item.id)
-                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                 )
                 finish()
             },
             onShareClick     = { item ->
-                shareClip(this, item)
-                finish()
+                viewModel.shareSummary(this, item) { finish() }
             },
             initialConfig = displayConfig
         )
@@ -158,8 +168,16 @@ class OverlayActivity : AppCompatActivity() {
         val dateBubble = findViewById<android.widget.TextView>(R.id.scrollbarDateBubble)
     
         recycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE && !isDraggingScrollbar) {
+                    ensureVisibleItemsLoaded(recyclerView, resetGuard = true)
+                }
+            }
+
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                 if (isDraggingScrollbar) return
+                lastRequestedViewport = null
+                viewportRetryCount = 0
     
                 val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
                 val totalItemCount = lm.itemCount
@@ -198,6 +216,9 @@ class OverlayActivity : AppCompatActivity() {
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     isDraggingScrollbar = true
+                    lastRequestedViewport = null
+                    viewportRetryCount = 0
+                    overlayAdapter.setFastDragging(true)
                     thumb.isPressed = true
                     dateBubbleCard.visibility = View.VISIBLE
                     handleScrollbarTouch(event.y, maxTrackHeight, lm, totalItemCount, thumb, recycler, dateBubbleCard, dateBubble)
@@ -209,8 +230,11 @@ class OverlayActivity : AppCompatActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     isDraggingScrollbar = false
+                    overlayAdapter.setFastDragging(false)
+                    dateBubbleJob?.cancel()
                     thumb.isPressed = false
                     dateBubbleCard.visibility = View.INVISIBLE
+                    recycler.post { ensureVisibleItemsLoaded(recycler, resetGuard = true) }
                     true
                 }
                 else -> false
@@ -231,12 +255,20 @@ class OverlayActivity : AppCompatActivity() {
         val targetPosition = (scrollPercent * totalItemCount).toInt().coerceIn(0, totalItemCount - 1)
         lm.scrollToPositionWithOffset(targetPosition, 0)
     
-        val item = overlayAdapter.currentList.getOrNull(targetPosition)
+        val item = overlayAdapter.peek(targetPosition)
+        val sortOrder = viewModel.sortOrder.value
         if (item != null) {
-            val itemCalendar = java.util.Calendar.getInstance().apply { timeInMillis = item.timestamp }
-            val currentCalendar = java.util.Calendar.getInstance()
-            val formatPattern = if (itemCalendar.get(java.util.Calendar.YEAR) == currentCalendar.get(java.util.Calendar.YEAR)) "dd MMM" else "dd MMM yyyy"
-            dateBubble.text = java.text.SimpleDateFormat(formatPattern, java.util.Locale.getDefault()).format(java.util.Date(item.timestamp))
+            dateBubbleJob?.cancel()
+            dateBubble.text = ScrollBubbleFormatter.format(item, sortOrder)
+        } else {
+            dateBubbleJob?.cancel()
+            dateBubbleJob = lifecycleScope.launch {
+                delay(45L)
+                val info = viewModel.getScrollBubbleInfo(targetPosition) ?: return@launch
+                if (isDraggingScrollbar) {
+                    dateBubble.text = ScrollBubbleFormatter.format(info, sortOrder)
+                }
+            }
         }
     
         val bubbleHeight = dateBubbleCard.height
@@ -245,23 +277,58 @@ class OverlayActivity : AppCompatActivity() {
         dateBubbleCard.translationY = targetBubbleY.coerceIn(0f, maxAllowedY)
     }
     
-    private fun toggleExpansion(itemId: Int) {
-        if (expandedItemIds.contains(itemId)) expandedItemIds.remove(itemId) else expandedItemIds.add(itemId)
-        overlayAdapter.setExpandedIds(expandedItemIds.toSet())
-    }
-    
-    private fun toggleReveal(itemId: Int) {
-        if (revealedItemIds.contains(itemId)) revealedItemIds.remove(itemId) else revealedItemIds.add(itemId)
-        overlayAdapter.setRevealedIds(revealedItemIds.toSet())
+    private fun ensureVisibleItemsLoaded(recyclerView: RecyclerView, resetGuard: Boolean = false) {
+        if (isDraggingScrollbar) return
+        val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
+        val first = lm.findFirstVisibleItemPosition()
+        val last = lm.findLastVisibleItemPosition()
+        if (first == RecyclerView.NO_POSITION || last == RecyclerView.NO_POSITION) return
+        val viewport = first to last
+        if (resetGuard) {
+            viewportRetryCount = 0
+        } else if (lastRequestedViewport == viewport && viewportRetryCount >= 2) {
+            return
+        }
+        if (overlayAdapter.requestLoadForRange(first, last)) {
+            if (lastRequestedViewport == viewport) viewportRetryCount++ else viewportRetryCount = 1
+            lastRequestedViewport = viewport
+        } else {
+            lastRequestedViewport = null
+            viewportRetryCount = 0
+        }
     }
 
     private fun setupSearchAndDatabaseFlows() {
         val searchEditText = findViewById<EditText>(R.id.overlaySearchInput)
         val btnFilter = findViewById<View>(R.id.btnOverlayFilter)
-    
-        // Observe the ViewModel's fully processed filter/search/sort flow
-        viewModel.filteredClips.observe(this) { clips ->
-            overlayAdapter.submitList(clips)
+        val recyclerView = findViewById<RecyclerView>(R.id.overlayClipboardRecycler)
+
+        overlayAdapter.addLoadStateListener { loadStates ->
+            val allIdle = loadStates.refresh is LoadState.NotLoading &&
+                loadStates.prepend is LoadState.NotLoading &&
+                loadStates.append is LoadState.NotLoading
+            if (allIdle && !isDraggingScrollbar && overlayAdapter.itemCount > 0) {
+                recyclerView.post { ensureVisibleItemsLoaded(recyclerView) }
+            }
+        }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    viewModel.pagedClips.collectLatest { pagingData ->
+                        overlayAdapter.submitData(pagingData)
+                    }
+                }
+                launch {
+                    viewModel.expandedIds.collect { ids -> overlayAdapter.setExpandedIds(ids) }
+                }
+                launch {
+                    viewModel.expandedFullTexts.collect { texts -> overlayAdapter.setExpandedFullTexts(texts) }
+                }
+                launch {
+                    viewModel.revealedSensitiveIds.collect { ids -> overlayAdapter.setRevealedIds(ids) }
+                }
+            }
         }
     
         searchEditText.addTextChangedListener(object : TextWatcher {
@@ -402,7 +469,7 @@ class OverlayActivity : AppCompatActivity() {
         dialog.show()
     }
     
-    private fun showLabelDialog(item: ClipboardItem) {
+    private fun showLabelDialog(item: ClipboardSummary) {
         val input = android.widget.EditText(this).apply {
             setText(item.label)
             hint = "Enter a label..."

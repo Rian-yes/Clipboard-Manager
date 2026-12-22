@@ -43,8 +43,11 @@
 -keep class * extends com.google.gson.reflect.TypeToken
 -keep public class * implements java.lang.reflect.Type
 
-# Keep backup and serialization model classes intact
+# Keep backup, serialization, and Paging 3 projection model classes intact
 -keep class nocom.rian.clipboardmanager.db.ClipboardItem { *; }
+-keep class nocom.rian.clipboardmanager.db.ClipboardItemFts { *; }
+-keep class nocom.rian.clipboardmanager.db.ClipboardSummary { *; }
+-keep class nocom.rian.clipboardmanager.db.ScrollBubbleInfo { *; }
 -keep class nocom.rian.clipboardmanager.db.BackupManifest { *; }
 -keep class nocom.rian.clipboardmanager.db.AutomationRule { *; }
 -keep class nocom.rian.clipboardmanager.db.BackupResult { *; }

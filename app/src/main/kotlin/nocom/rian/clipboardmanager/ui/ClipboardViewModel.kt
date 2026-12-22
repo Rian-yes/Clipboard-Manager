@@ -1,29 +1,67 @@
 package nocom.rian.clipboardmanager.ui
 
 import android.app.Application
-import androidx.lifecycle.*
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.util.Log
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import androidx.paging.Pager
+import androidx.paging.PagingConfig
+import androidx.paging.PagingData
+import androidx.paging.cachedIn
+import androidx.paging.map
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import nocom.rian.clipboardmanager.db.AppDatabase
+import nocom.rian.clipboardmanager.db.ClipFilter
+import nocom.rian.clipboardmanager.db.ClipQueryParams
+import nocom.rian.clipboardmanager.db.ClipSearchField
+import nocom.rian.clipboardmanager.db.ClipSortOrder
 import nocom.rian.clipboardmanager.db.ClipboardItem
 import nocom.rian.clipboardmanager.db.ClipboardRepository
-import nocom.rian.clipboardmanager.db.AppDatabase
+import nocom.rian.clipboardmanager.db.ClipboardSummary
+import nocom.rian.clipboardmanager.db.ScrollBubbleInfo
+import java.io.File
+
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class ClipboardViewModel(application: Application) : AndroidViewModel(application) {
 
+    private data class ClipFlagOverride(
+        val isPinned: Boolean,
+        val isFavorite: Boolean,
+        val isSensitive: Boolean
+    )
+
     private val repository: ClipboardRepository
-    val allClips: LiveData<List<ClipboardItem>>
-    val filteredClips: LiveData<List<ClipboardItem>>
-    
-    private val _localOverrides = MutableStateFlow<Map<Int, ClipboardItem>>(emptyMap())
+
+    val pagedClips: Flow<PagingData<ClipboardSummary>>
+    val filteredCount: StateFlow<Int>
+    val selectedAllPinned: StateFlow<Boolean>
+
+    private val _localOverrides = MutableStateFlow<Map<Int, ClipFlagOverride>>(emptyMap())
 
     private val _expandedIds = MutableStateFlow<Set<Int>>(emptySet())
     val expandedIds: StateFlow<Set<Int>> = _expandedIds
+
+    private val _expandedFullTexts = MutableStateFlow<Map<Int, String>>(emptyMap())
+    val expandedFullTexts: StateFlow<Map<Int, String>> = _expandedFullTexts
 
     private val _selectedIds = MutableStateFlow<Set<Int>>(emptySet())
     val selectedIds: StateFlow<Set<Int>> = _selectedIds
@@ -40,7 +78,19 @@ class ClipboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val _activeFilter = MutableStateFlow(Filter.ALL)
     val activeFilter: StateFlow<Filter> = _activeFilter
 
-    enum class SearchField { ALL, CONTENT, APP_NAME, LABEL, PACKAGE, WINDOW, ACTIVITY, PREVIOUS_APP_NAME, PREVIOUS_PACKAGE, PREVIOUS_WINDOW, PREVIOUS_ACTIVITY}
+    enum class SearchField {
+        ALL,
+        CONTENT,
+        APP_NAME,
+        LABEL,
+        PACKAGE,
+        WINDOW,
+        ACTIVITY,
+        PREVIOUS_APP_NAME,
+        PREVIOUS_PACKAGE,
+        PREVIOUS_WINDOW,
+        PREVIOUS_ACTIVITY
+    }
     private val _searchField = MutableStateFlow(SearchField.ALL)
     val searchField: StateFlow<SearchField> = _searchField
 
@@ -48,111 +98,144 @@ class ClipboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val _sortOrder = MutableStateFlow(SortOrder.NEWEST)
     val sortOrder: StateFlow<SortOrder> = _sortOrder
 
-    private var cachedClips: List<ClipboardItem> = emptyList()
+    private val queryParams: StateFlow<ClipQueryParams>
 
-    // Tracks sequential execution per item ID to safely support sub-0.5s rapid clicks
-    private val dbWriteJobs = mutableMapOf<Int, Job>()
+    // Tracks sequential execution per (itemId, flag) so rapid toggles on different flags never cancel each other
+    private val dbWriteJobs = mutableMapOf<String, Job>()
+    private val fullTextFetchJobs = mutableMapOf<Int, Job>()
 
     // ── 1. INITIALIZATION & REACTIVE STREAMS ───────────────────────────────────
 
     init {
         val dao = AppDatabase.getDatabase(application).clipboardDao()
         repository = ClipboardRepository(dao)
-        allClips = repository.allClips.asLiveData()
-    
-        viewModelScope.launch {
-            repository.allClips.collect { dbClips ->
-                val overrides = _localOverrides.value
-                if (overrides.isEmpty()) return@collect
-                val confirmedIds = overrides.keys.filter { id ->
-                    val db = dbClips.find { it.id == id } ?: return@filter false
-                    val ov = overrides[id]              ?: return@filter false
-                    db.isPinned    == ov.isPinned   &&
-                    db.isFavorite  == ov.isFavorite &&
-                    db.isSensitive == ov.isSensitive
-                }.toSet()
-                if (confirmedIds.isNotEmpty()) {
-                    _localOverrides.value = _localOverrides.value - confirmedIds
-                }
-            }
-        }
-    
-        val effectiveClips = combine(repository.allClips, _localOverrides) { clips, overrides ->
-            if (overrides.isEmpty()) clips else clips.map { overrides[it.id] ?: it }
-        }
-    
-        filteredClips = combine(
-            effectiveClips,
-            _searchQuery,
+
+        val debouncedQuery = _searchQuery
+            .debounce { query -> if (query.isBlank()) 0L else 200L }
+            .distinctUntilChanged()
+
+        queryParams = combine(
+            debouncedQuery,
             _activeFilter,
             _searchField,
             _sortOrder
-        ) { clips, query, filter, searchField, sortOrder ->
-    
-            val base = when (filter) {
-                Filter.SENSITIVE -> clips.filter { it.isSensitive }
-                Filter.PINNED    -> clips.filter { it.isPinned }
-                Filter.FAVORITES -> clips.filter { it.isFavorite }
-                Filter.IMAGES    -> clips.filter { it.mimeType?.startsWith("image/") == true }
-                Filter.LABELED   -> clips.filter { !it.label.isNullOrBlank() }
-                Filter.ALL       -> clips
+        ) { query, filter, searchField, sortOrder ->
+            ClipQueryParams(
+                query = query,
+                filter = filter.toClipFilter(),
+                searchField = searchField.toClipSearchField(),
+                sortOrder = sortOrder.toClipSortOrder()
+            )
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = ClipQueryParams()
+        )
+
+        filteredCount = queryParams
+            .flatMapLatest { params -> repository.observeCount(params) }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000L),
+                initialValue = 0
+            )
+
+        selectedAllPinned = _selectedIds
+            .mapLatest { ids ->
+                if (ids.isEmpty()) false
+                else withContext(Dispatchers.IO) { repository.areAllPinned(ids) }
             }
-    
-            val searched = if (query.isBlank()) base else base.filter { item ->
-                when (searchField) {
-                    SearchField.ALL      ->
-                        item.clip?.contains(query, ignoreCase = true) == true ||
-                        item.appName?.contains(query, ignoreCase = true) == true ||
-                        item.label?.contains(query, ignoreCase = true) == true ||
-                        item.packageName?.contains(query, ignoreCase = true) == true ||
-                        item.windowLabel?.contains(query, ignoreCase = true) == true ||
-                        item.activityName?.contains(query, ignoreCase = true) == true ||
-                        item.previousAppName?.contains(query, ignoreCase = true) == true ||
-                        item.previousPackageName?.contains(query, ignoreCase = true) == true ||
-                        item.previousWindowLabel?.contains(query, ignoreCase = true) == true ||
-                        item.previousActivityName?.contains(query, ignoreCase = true) == true
-                    SearchField.CONTENT  -> item.clip?.contains(query, ignoreCase = true) == true
-                    SearchField.APP_NAME -> item.appName?.contains(query, ignoreCase = true) == true
-                    SearchField.LABEL    -> item.label?.contains(query, ignoreCase = true) == true
-                    SearchField.PACKAGE  -> item.packageName?.contains(query, ignoreCase = true) == true
-                    SearchField.WINDOW   -> item.windowLabel?.contains(query, ignoreCase = true) == true
-                    SearchField.ACTIVITY -> item.activityName?.contains(query, ignoreCase = true) == true
-                    SearchField.PREVIOUS_APP_NAME -> item.previousAppName?.contains(query, ignoreCase = true) == true
-                    SearchField.PREVIOUS_PACKAGE  -> item.previousPackageName?.contains(query, ignoreCase = true) == true
-                    SearchField.PREVIOUS_WINDOW   -> item.previousWindowLabel?.contains(query, ignoreCase = true) == true
-                    SearchField.PREVIOUS_ACTIVITY -> item.previousActivityName?.contains(query, ignoreCase = true) == true
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000L),
+                initialValue = false
+            )
+
+        val basePagedClips = queryParams
+            .flatMapLatest { params ->
+                Pager(
+                    config = PagingConfig(
+                        pageSize = 60,
+                        initialLoadSize = 120,
+                        prefetchDistance = 40,
+                        enablePlaceholders = true,
+                        maxSize = PagingConfig.MAX_SIZE_UNBOUNDED,
+                        jumpThreshold = 500
+                    ),
+                    pagingSourceFactory = { repository.getPagedSummaries(params) }
+                ).flow
+            }
+            .cachedIn(viewModelScope)
+
+        pagedClips = combine(basePagedClips, _localOverrides) { pagingData, overrides ->
+            if (overrides.isEmpty()) {
+                pagingData
+            } else {
+                pagingData.map { item ->
+                    val ov = overrides[item.id] ?: return@map item
+                    item.copy(
+                        isPinned = ov.isPinned,
+                        isFavorite = ov.isFavorite,
+                        isSensitive = ov.isSensitive
+                    )
                 }
             }
-    
-            when (sortOrder) {
-                SortOrder.NEWEST    ->
-                    searched.sortedWith(compareByDescending<ClipboardItem> { it.isPinned }
-                        .thenByDescending { it.timestamp })
-                SortOrder.OLDEST    ->
-                    searched.sortedWith(compareByDescending<ClipboardItem> { it.isPinned }
-                        .thenBy { it.timestamp })
-                SortOrder.LAST_USED ->
-                    searched.sortedWith(compareByDescending<ClipboardItem> { it.isPinned }
-                        .thenByDescending { it.timestamp })
-                SortOrder.ALPHA     ->
-                    searched.sortedWith(compareByDescending<ClipboardItem> { it.isPinned }
-                        .thenBy { (it.clip ?: it.appName ?: "").lowercase() })
-                SortOrder.ALPHA_APP ->
-                    searched.sortedWith(compareByDescending<ClipboardItem> { it.isPinned }
-                        .thenBy { (it.appName ?: "").lowercase() })
-                SortOrder.TYPE      ->
-                    searched.sortedWith(compareByDescending<ClipboardItem> { it.isPinned }
-                        .thenBy { it.mimeType ?: "text/plain" }
-                        .thenByDescending { it.timestamp })
-            }
-        }.asLiveData()
+        }
     }
 
-    // ── Helper for thread-confined sequential atomic DB updates ────────────────
-    private fun safelyExecuteDbWrite(itemId: Int, block: suspend () -> Unit) {
-        dbWriteJobs[itemId]?.cancel()
-        dbWriteJobs[itemId] = viewModelScope.launch(Dispatchers.IO) {
+    private fun Filter.toClipFilter(): ClipFilter = when (this) {
+        Filter.ALL -> ClipFilter.ALL
+        Filter.PINNED -> ClipFilter.PINNED
+        Filter.FAVORITES -> ClipFilter.FAVORITES
+        Filter.IMAGES -> ClipFilter.IMAGES
+        Filter.SENSITIVE -> ClipFilter.SENSITIVE
+        Filter.LABELED -> ClipFilter.LABELED
+    }
+
+    private fun SearchField.toClipSearchField(): ClipSearchField = when (this) {
+        SearchField.ALL -> ClipSearchField.ALL
+        SearchField.CONTENT -> ClipSearchField.CONTENT
+        SearchField.APP_NAME -> ClipSearchField.APP_NAME
+        SearchField.LABEL -> ClipSearchField.LABEL
+        SearchField.PACKAGE -> ClipSearchField.PACKAGE
+        SearchField.WINDOW -> ClipSearchField.WINDOW
+        SearchField.ACTIVITY -> ClipSearchField.ACTIVITY
+        SearchField.PREVIOUS_APP_NAME -> ClipSearchField.PREVIOUS_APP_NAME
+        SearchField.PREVIOUS_PACKAGE -> ClipSearchField.PREVIOUS_PACKAGE
+        SearchField.PREVIOUS_WINDOW -> ClipSearchField.PREVIOUS_WINDOW
+        SearchField.PREVIOUS_ACTIVITY -> ClipSearchField.PREVIOUS_ACTIVITY
+    }
+
+    private fun SortOrder.toClipSortOrder(): ClipSortOrder = when (this) {
+        SortOrder.NEWEST -> ClipSortOrder.NEWEST
+        SortOrder.OLDEST -> ClipSortOrder.OLDEST
+        SortOrder.LAST_USED -> ClipSortOrder.LAST_USED
+        SortOrder.ALPHA -> ClipSortOrder.ALPHA
+        SortOrder.ALPHA_APP -> ClipSortOrder.ALPHA_APP
+        SortOrder.TYPE -> ClipSortOrder.TYPE
+    }
+
+    // ── Helper for per-flag sequential atomic DB updates ───────────────────────
+
+    private fun safelyExecuteFlagWrite(
+        itemId: Int,
+        flagKey: String,
+        expected: ClipFlagOverride,
+        block: suspend () -> Unit
+    ) {
+        val jobKey = "$itemId:$flagKey"
+        dbWriteJobs[jobKey]?.cancel()
+        dbWriteJobs[jobKey] = viewModelScope.launch(Dispatchers.IO) {
             block()
+            val dbItem = repository.findById(itemId)
+            val currentOverride = _localOverrides.value[itemId]
+            if (dbItem != null && currentOverride == expected &&
+                dbItem.isPinned == expected.isPinned &&
+                dbItem.isFavorite == expected.isFavorite &&
+                dbItem.isSensitive == expected.isSensitive
+            ) {
+                _localOverrides.value = _localOverrides.value - itemId
+            }
         }
     }
 
@@ -163,22 +246,58 @@ class ClipboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun setSearchField(field: SearchField) { _searchField.value = field }
     fun setSortOrder(order: SortOrder) { _sortOrder.value = order }
 
+    suspend fun getScrollBubbleInfo(position: Int): ScrollBubbleInfo? =
+        withContext(Dispatchers.IO) {
+            repository.getScrollBubbleInfo(queryParams.value, position)
+        }
+
     // ── 3. SELECTION & EXPANSION MANAGEMENT ────────────────────────────────────
 
-    fun toggleExpand(itemId: Int) {
+    fun toggleExpand(item: ClipboardSummary) {
         val current = _expandedIds.value
-        _expandedIds.value = if (current.contains(itemId)) current - itemId else current + itemId
+        val collapsing = current.contains(item.id)
+        if (collapsing) {
+            _expandedIds.value = current - item.id
+            fullTextFetchJobs.remove(item.id)?.cancel()
+            if (_expandedFullTexts.value.containsKey(item.id)) {
+                _expandedFullTexts.value = _expandedFullTexts.value - item.id
+            }
+        } else {
+            _expandedIds.value = current + item.id
+            if (item.isTruncated && !_expandedFullTexts.value.containsKey(item.id)) {
+                ensureFullTextLoaded(item.id)
+            }
+        }
     }
 
-    fun toggleSelection(item: ClipboardItem) {
+    fun ensureFullTextLoaded(itemId: Int) {
+        if (_expandedFullTexts.value.containsKey(itemId)) return
+        fullTextFetchJobs[itemId]?.cancel()
+        fullTextFetchJobs[itemId] = viewModelScope.launch(Dispatchers.IO) {
+            val fullClip = repository.findById(itemId)?.clip ?: return@launch
+            if (_expandedIds.value.contains(itemId)) {
+                _expandedFullTexts.value = _expandedFullTexts.value + (itemId to fullClip)
+            }
+        }
+    }
+
+    fun toggleSelection(item: ClipboardSummary) {
         val current = _selectedIds.value
         _selectedIds.value = if (current.contains(item.id)) current - item.id else current + item.id
         _isSelectionMode.value = _selectedIds.value.isNotEmpty()
     }
 
-    fun selectAll(clips: List<ClipboardItem>) {
-        _selectedIds.value = clips.map { it.id }.toSet()
-        _isSelectionMode.value = _selectedIds.value.isNotEmpty()
+    fun selectAllCurrentFilter() = viewModelScope.launch {
+        val totalVisible = filteredCount.value
+        if (totalVisible > 0 && _selectedIds.value.size == totalVisible) {
+            clearSelection()
+            return@launch
+        }
+        val ids = withContext(Dispatchers.IO) {
+            repository.getIds(queryParams.value).toSet()
+        }
+        _selectedIds.value = ids
+        _isSelectionMode.value = ids.isNotEmpty()
     }
 
     fun clearSelection() {
@@ -186,60 +305,70 @@ class ClipboardViewModel(application: Application) : AndroidViewModel(applicatio
         _isSelectionMode.value = false
     }
 
-    // ── 4. ITEM STATE TOGGLES (OPTIMISTIC) ─────────────────────────────────────
-    fun toggleFavorite(item: ClipboardItem) {
-        val current = _localOverrides.value[item.id] ?: item
-        val updated = current.copy(isFavorite = !current.isFavorite)
+    // ── 4. ITEM STATE TOGGLES (OPTIMISTIC, TARGETED COLUMN UPDATES) ───────────
+
+    private fun currentFlags(item: ClipboardSummary): ClipFlagOverride =
+        _localOverrides.value[item.id] ?: ClipFlagOverride(
+            isPinned = item.isPinned,
+            isFavorite = item.isFavorite,
+            isSensitive = item.isSensitive
+        )
+
+    fun toggleFavorite(item: ClipboardSummary) {
+        val updated = currentFlags(item).let { it.copy(isFavorite = !it.isFavorite) }
         _localOverrides.value = _localOverrides.value + (item.id to updated)
 
-        safelyExecuteDbWrite(item.id) {
-            repository.update(updated)   // was: repository.toggleFavorite(updated)
+        safelyExecuteFlagWrite(item.id, "favorite", updated) {
+            repository.updateFavoriteStatus(item.id, updated.isFavorite)
         }
     }
 
-    fun toggleSensitive(item: ClipboardItem) {
-        val current = _localOverrides.value[item.id] ?: item
-        val updated = current.copy(isSensitive = !current.isSensitive)
+    fun toggleSensitive(item: ClipboardSummary) {
+        val updated = currentFlags(item).let { it.copy(isSensitive = !it.isSensitive) }
         _localOverrides.value = _localOverrides.value + (item.id to updated)
 
-        safelyExecuteDbWrite(item.id) {
-            repository.update(updated)   // was: repository.toggleSensitive(updated)
+        if (updated.isSensitive && _expandedIds.value.contains(item.id)) {
+            _expandedIds.value = _expandedIds.value - item.id
+            fullTextFetchJobs.remove(item.id)?.cancel()
+            _expandedFullTexts.value = _expandedFullTexts.value - item.id
+        }
+
+        safelyExecuteFlagWrite(item.id, "sensitive", updated) {
+            repository.updateSensitiveStatus(item.id, updated.isSensitive)
         }
     }
-    fun togglePin(item: ClipboardItem) {
-        val current = _localOverrides.value[item.id] ?: item
-        val updated = current.copy(isPinned = !current.isPinned)
+
+    fun togglePin(item: ClipboardSummary) {
+        val updated = currentFlags(item).let { it.copy(isPinned = !it.isPinned) }
         _localOverrides.value = _localOverrides.value + (item.id to updated)
-        
-        safelyExecuteDbWrite(item.id) {
-            repository.update(updated)
+
+        safelyExecuteFlagWrite(item.id, "pin", updated) {
+            repository.updatePinStatus(item.id, updated.isPinned)
         }
     }
 
     fun toggleRevealSensitive(itemId: Int) {
         val current = _revealedSensitiveIds.value
-        val willBeHidden = current.contains(itemId) // If true, it's about to be removed from revealed -> hidden
-        
+        val willBeHidden = current.contains(itemId)
+
         _revealedSensitiveIds.value = if (willBeHidden) current - itemId else current + itemId
-        
-        // Clean up expansion states safely on state update thread if hiding the clip
+
         if (willBeHidden) {
             _expandedIds.value = _expandedIds.value - itemId
+            fullTextFetchJobs.remove(itemId)?.cancel()
+            _expandedFullTexts.value = _expandedFullTexts.value - itemId
         }
     }
 
     fun togglePinSelectedClips() = viewModelScope.launch {
         val ids = _selectedIds.value
         if (ids.isEmpty()) return@launch
-        val selectedItems = (filteredClips.value ?: emptyList()).filter { ids.contains(it.id) }
-        if (selectedItems.isEmpty()) return@launch
-        val allPinned = selectedItems.all { it.isPinned }
 
         withContext(Dispatchers.IO) {
-            selectedItems.forEach { repository.update(it.copy(isPinned = !allPinned)) }
+            val allPinned = repository.areAllPinned(ids)
+            repository.updatePinStatusForIds(ids, !allPinned)
         }
-        _selectedIds.value = emptySet()
-        _isSelectionMode.value = false
+        clearSelection()
     }
 
     // ── 5. DATABASE MUTATIONS (INSERT / UPDATE) ───────────────────────────────
@@ -247,22 +376,22 @@ class ClipboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun insert(clip: String) = viewModelScope.launch(Dispatchers.IO) {
         repository.insert(
             ClipboardItem(
-                clip        = clip,
-                appName     = "Manual Entry",
+                clip = clip,
+                appName = "Manual Entry",
                 packageName = "nocom.rian.clipboardmanager",
-                timestamp   = System.currentTimeMillis()
+                timestamp = System.currentTimeMillis()
             )
         )
     }
 
-    fun updateLabel(item: ClipboardItem, label: String?) = viewModelScope.launch(Dispatchers.IO) {
+    fun updateLabel(item: ClipboardSummary, label: String?) = viewModelScope.launch(Dispatchers.IO) {
         repository.updateLabel(item.id, label)
     }
-    
+
     fun restoreClip(item: ClipboardItem) = viewModelScope.launch(Dispatchers.IO) {
-    repository.insert(item.copy(id = 0))
-}
-    
+        repository.insert(item.copy(id = 0))
+    }
+
     fun updateClipById(
         itemId: Int,
         newClip: String?,
@@ -276,117 +405,218 @@ class ClipboardViewModel(application: Application) : AndroidViewModel(applicatio
         newPreviousWindowLabel: String?,
         newPreviousActivityName: String?
     ) = viewModelScope.launch(Dispatchers.IO) {
-        val item = repository.getAllClips().find { it.id == itemId } ?: return@launch
+        val item = repository.findById(itemId) ?: return@launch
         repository.update(
             item.copy(
-                clip         = if (item.mimeType?.startsWith("image/") == true) item.clip else newClip,
-                label        = newLabel,
-                appName      = newAppName,
-                packageName  = newPackageName,
-                windowLabel  = newWindowLabel,
+                clip = if (item.mimeType?.startsWith("image/") == true) item.clip else newClip,
+                label = newLabel,
+                appName = newAppName,
+                packageName = newPackageName,
+                windowLabel = newWindowLabel,
                 activityName = newActivityName,
-                previousAppName      = newPreviousAppName,
-                previousPackageName  = newPreviousPackageName,
-                previousWindowLabel  = newPreviousWindowLabel,
+                previousAppName = newPreviousAppName,
+                previousPackageName = newPreviousPackageName,
+                previousWindowLabel = newPreviousWindowLabel,
                 previousActivityName = newPreviousActivityName
             )
         )
     }
-    
-    // ── 6. DELETION ACTIONS & HELPERS ──────────────────────────────────────────
-    private fun deleteImageFileIfNeeded(item: ClipboardItem) {
-        if (item.mimeType?.startsWith("image/") == true && item.filePath != null) {
-            val path = item.filePath
-            val count = runBlocking { repository.countByFilePath(path) }
-            if (count <= 1) {
-                val file = java.io.File(path)
+
+    // ── 6. DELETION ACTIONS & HELPERS (WITH FILE REF COUNTING) ────────────────
+
+    private suspend fun deleteImageFileIfUnreferenced(mimeType: String?, filePath: String?) {
+        if (mimeType?.startsWith("image/") == true && filePath != null) {
+            val remainingRefs = repository.countByFilePath(filePath)
+            if (remainingRefs == 0) {
+                val file = File(filePath)
                 if (file.exists()) {
-                    android.util.Log.d("ClipboardViewModel", "Image deleted: $path")
+                    Log.d("ClipboardViewModel", "Image deleted: $filePath")
                     file.delete()
                 }
             } else {
-                android.util.Log.d("ClipboardViewModel", "Image file $path kept as it is referenced by other items")
+                Log.d("ClipboardViewModel", "Image file $filePath kept as it is referenced by $remainingRefs other item(s)")
             }
         }
     }
 
-        // Add a flag to delay file deletion
-    fun delete(item: ClipboardItem, deleteFile: Boolean = true) = viewModelScope.launch(Dispatchers.IO) {
+    /**
+     * Fetches the full [ClipboardItem] before deleting by ID so Undo can restore
+     * truncated clips without losing any text.
+     */
+    fun delete(
+        item: ClipboardSummary,
+        deleteFile: Boolean = true,
+        onDeleted: ((ClipboardItem) -> Unit)? = null
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        val fullItem = repository.findById(item.id)
+        repository.deleteById(item.id)
         if (deleteFile) {
-            deleteImageFileIfNeeded(item)
+            deleteImageFileIfUnreferenced(
+                fullItem?.mimeType ?: item.mimeType,
+                fullItem?.filePath ?: item.filePath
+            )
         }
-        repository.delete(item)
+
+        fullTextFetchJobs.remove(item.id)?.cancel()
+        _expandedIds.value = _expandedIds.value - item.id
+        _expandedFullTexts.value = _expandedFullTexts.value - item.id
+        _localOverrides.value = _localOverrides.value - item.id
+        if (_selectedIds.value.contains(item.id)) {
+            val remaining = _selectedIds.value - item.id
+            _selectedIds.value = remaining
+            _isSelectionMode.value = remaining.isNotEmpty()
+        }
+
+        if (fullItem != null && onDeleted != null) {
+            withContext(Dispatchers.Main) { onDeleted(fullItem) }
+        }
     }
 
-    // Add a new function specifically to clean up the file later
     fun deleteImageFile(item: ClipboardItem) = viewModelScope.launch(Dispatchers.IO) {
-        deleteImageFileIfNeeded(item)
+        deleteImageFileIfUnreferenced(item.mimeType, item.filePath)
     }
-
 
     fun deleteAllUnpinned() = viewModelScope.launch(Dispatchers.IO) {
-        repository.getUnpinnedItems().forEach { deleteImageFileIfNeeded(it) }
+        val unpinnedPaths = repository.getUnpinnedItems()
+            .filter { it.mimeType?.startsWith("image/") == true }
+            .mapNotNull { it.filePath }
+            .toSet()
         repository.clearUnpinned()
+        unpinnedPaths.forEach { path ->
+            deleteImageFileIfUnreferenced("image/*", path)
+        }
     }
 
     fun deleteSelectedClips() = viewModelScope.launch {
         val ids = _selectedIds.value
         if (ids.isEmpty()) return@launch
-        val selectedItems = (filteredClips.value ?: emptyList()).filter { ids.contains(it.id) }
 
         withContext(Dispatchers.IO) {
-            selectedItems.forEach { item ->
-                deleteImageFileIfNeeded(item)
-                repository.delete(item)
+            val candidateImagePaths = repository.getImagePathsForIds(ids).toSet()
+            repository.deleteByIds(ids)
+            candidateImagePaths.forEach { path ->
+                deleteImageFileIfUnreferenced("image/*", path)
             }
         }
-        _selectedIds.value = emptySet()
-        _isSelectionMode.value = false
+        clearSelection()
     }
 
-    // ── 7. SYSTEM INTERACTION (CLIPBOARD COPY) ─────────────────────────────────
+    // ── 7. SYSTEM INTERACTION (CLIPBOARD COPY & SHARE) ────────────────────────
 
-    fun copyToClipboard(context: android.content.Context, item: ClipboardItem) {
-        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                as android.content.ClipboardManager
+    fun copyToClipboard(
+        context: Context,
+        item: ClipboardSummary,
+        onComplete: (() -> Unit)? = null
+    ) {
+        val appContext = context.applicationContext
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
-//        val internalFlag = android.os.PersistableBundle().apply {
-//            putBoolean("IS_INTERNAL_COPY", true)
-//        }
-
-        if (item.mimeType?.startsWith("image/") == true) {
-            val file = java.io.File(item.filePath ?: return)
+        if (item.isImage) {
+            val file = File(item.filePath ?: run { onComplete?.invoke(); return })
             if (!file.exists()) {
-                android.util.Log.e("ClipboardViewModel", "Image missing: ${item.filePath}")
+                Log.e("ClipboardViewModel", "Image missing: ${item.filePath}")
+                onComplete?.invoke()
                 return
             }
-            val uri = androidx.core.content.FileProvider.getUriForFile(
-                context, "${context.packageName}.fileprovider", file
+            val uri = FileProvider.getUriForFile(
+                appContext, "${appContext.packageName}.fileprovider", file
             )
-            val clipData = android.content.ClipData.newUri(context.contentResolver, "Copied Image", uri)
-//         // clipData.description.extras = internalFlag
-            clipboard.setPrimaryClip(clipData)
-        } else {
-            val clipData = android.content.ClipData.newPlainText("Copied Clip", item.clip)
-            // clipData.description.extras = internalFlag
-            clipboard.setPrimaryClip(clipData)
+            clipboard.setPrimaryClip(ClipData.newUri(appContext.contentResolver, "Copied Image", uri))
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.refreshExistingClip(item.id, System.currentTimeMillis())
+            }
+            onComplete?.invoke()
+            return
+        }
+
+        if (!item.isTruncated) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Copied Clip", item.clipPreview ?: ""))
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.refreshExistingClip(item.id, System.currentTimeMillis())
+            }
+            onComplete?.invoke()
+            return
+        }
+
+        val cachedFull = _expandedFullTexts.value[item.id]
+        if (cachedFull != null) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Copied Clip", cachedFull))
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.refreshExistingClip(item.id, System.currentTimeMillis())
+            }
+            onComplete?.invoke()
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val fullText = repository.findById(item.id)?.clip ?: item.clipPreview ?: ""
+            repository.refreshExistingClip(item.id, System.currentTimeMillis())
+            withContext(Dispatchers.Main) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("Copied Clip", fullText))
+                onComplete?.invoke()
+            }
         }
     }
+
+    fun shareSummary(
+        context: Context,
+        item: ClipboardSummary,
+        onStarted: (() -> Unit)? = null
+    ) {
+        if (item.isImage || !item.isTruncated) {
+            shareClip(
+                context,
+                ClipboardItem(
+                    id = item.id,
+                    date = item.date,
+                    time = item.time,
+                    timestamp = item.timestamp,
+                    clip = item.clipPreview,
+                    mimeType = item.mimeType,
+                    filePath = item.filePath
+                )
+            )
+            onStarted?.invoke()
+            return
+        }
+
+        val cachedFull = _expandedFullTexts.value[item.id]
+        if (cachedFull != null) {
+            shareClip(
+                context,
+                ClipboardItem(
+                    id = item.id,
+                    date = item.date,
+                    time = item.time,
+                    timestamp = item.timestamp,
+                    clip = cachedFull,
+                    mimeType = item.mimeType,
+                    filePath = item.filePath
+                )
+            )
+            onStarted?.invoke()
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val fullItem = repository.findById(item.id) ?: return@launch
+            withContext(Dispatchers.Main) {
+                shareClip(context, fullItem)
+                onStarted?.invoke()
+            }
+        }
+    }
+
     // ── 8. GARBAGE COLLECTION ──────────────────────────────────────────────────
 
-    fun cleanupOrphanedFiles(vararg directories: java.io.File) = viewModelScope.launch(Dispatchers.IO) {
-        // 1. Hit the database exactly ONCE
-        val validPaths = repository.getAllClips()
-            .mapNotNull { it.filePath }
-            .toSet()
+    fun cleanupOrphanedFiles(vararg directories: File) = viewModelScope.launch(Dispatchers.IO) {
+        val validPaths = repository.getAllFilePaths().toSet()
 
-        // 2. Loop through every directory you passed in
         directories.forEach { directory ->
             if (directory.exists() && directory.isDirectory) {
                 directory.listFiles()?.forEach { file ->
-                    // 3. Delete if it's not in the database
                     if (!validPaths.contains(file.absolutePath)) {
-                        android.util.Log.d("ClipboardViewModel", "Garbage collected orphaned file: ${file.name}")
+                        Log.d("ClipboardViewModel", "Garbage collected orphaned file: ${file.name}")
                         file.delete()
                     }
                 }
@@ -395,16 +625,16 @@ class ClipboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 }
 
-fun shareClip(context: android.content.Context, item: nocom.rian.clipboardmanager.db.ClipboardItem) {
+fun shareClip(context: Context, item: ClipboardItem) {
     val sendIntent = android.content.Intent().apply {
         action = android.content.Intent.ACTION_SEND
         if (item.mimeType?.startsWith("image/") == true) {
-            val file = java.io.File(item.filePath ?: return)
+            val file = File(item.filePath ?: return)
             if (!file.exists()) {
                 android.widget.Toast.makeText(context, "Image file not found", android.widget.Toast.LENGTH_SHORT).show()
                 return
             }
-            val uri = androidx.core.content.FileProvider.getUriForFile(
+            val uri = FileProvider.getUriForFile(
                 context, "${context.packageName}.fileprovider", file
             )
             putExtra(android.content.Intent.EXTRA_STREAM, uri)

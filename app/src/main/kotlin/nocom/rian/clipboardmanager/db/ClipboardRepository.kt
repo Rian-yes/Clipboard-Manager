@@ -1,12 +1,67 @@
 package nocom.rian.clipboardmanager.db
 
+import androidx.paging.PagingSource
 import kotlinx.coroutines.flow.Flow
 import androidx.room.withTransaction
 
 class ClipboardRepository(private val clipboardDao: ClipboardDao) {
 
+    companion object {
+        private const val SQLITE_IN_CHUNK_SIZE = 900
+    }
+
     val allClips: Flow<List<ClipboardItem>> = clipboardDao.getAllClips()
     val favoriteClips: Flow<List<ClipboardItem>> = clipboardDao.getFavoriteClips()
+
+    fun getPagedSummaries(params: ClipQueryParams): PagingSource<Int, ClipboardSummary> =
+        clipboardDao.getPagedSummaries(ClipboardQueryBuilder.buildPagedSummariesQuery(params))
+
+    fun observeCount(params: ClipQueryParams): Flow<Int> =
+        clipboardDao.observeCount(ClipboardQueryBuilder.buildCountQuery(params))
+
+    suspend fun getIds(params: ClipQueryParams): List<Int> =
+        clipboardDao.getIds(ClipboardQueryBuilder.buildIdsQuery(params))
+
+    suspend fun getScrollBubbleInfo(params: ClipQueryParams, position: Int): ScrollBubbleInfo? =
+        clipboardDao.getScrollBubbleInfo(ClipboardQueryBuilder.buildScrollBubbleQuery(params, position))
+
+    suspend fun getAllFilePaths(): List<String> = clipboardDao.getAllFilePaths()
+
+    suspend fun getImagePathsForIds(ids: Set<Int>): List<String> =
+        if (ids.isEmpty()) emptyList()
+        else ids.chunked(SQLITE_IN_CHUNK_SIZE).flatMap { chunk ->
+            clipboardDao.getImagePathsForIds(chunk)
+        }
+
+    suspend fun areAllPinned(ids: Set<Int>): Boolean {
+        if (ids.isEmpty()) return false
+        return ids.chunked(SQLITE_IN_CHUNK_SIZE).all { chunk ->
+            clipboardDao.countUnpinnedInIds(chunk) == 0
+        }
+    }
+
+    suspend fun updatePinStatusForIds(ids: Set<Int>, pinned: Boolean) {
+        ids.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+            clipboardDao.updatePinStatusForIds(chunk, pinned)
+        }
+    }
+
+    suspend fun deleteById(id: Int) = clipboardDao.deleteById(id)
+
+    suspend fun deleteByIds(ids: Set<Int>) {
+        ids.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+            clipboardDao.deleteByIds(chunk)
+        }
+    }
+
+    suspend fun updatePinStatus(id: Int, pinned: Boolean) =
+        clipboardDao.updatePinStatus(id, pinned)
+
+    suspend fun updateFavoriteStatus(id: Int, isFavorite: Boolean) =
+        clipboardDao.updateFavoriteStatus(id, isFavorite)
+
+    suspend fun updateSensitiveStatus(id: Int, isSensitive: Boolean) =
+        clipboardDao.updateSensitiveStatus(id, isSensitive)
 
     suspend fun insert(item: ClipboardItem) = clipboardDao.insert(item)
     suspend fun update(item: ClipboardItem) = clipboardDao.update(item)
